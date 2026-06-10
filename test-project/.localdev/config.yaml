@@ -1,0 +1,83 @@
+# localdev test configuration — exercises every supported feature.
+# Run: localdev doctor && localdev up
+project: test-pilot
+
+# ── Long-running ECS-style containers ──────────────────────────
+ecs:
+  - name: main-api
+    dockerfile: ./Dockerfile
+    port: 8080
+    depends_on:
+      - primary-db
+      - ctum-bucket
+      - task-queue
+    env:
+      LOG_LEVEL: debug
+      ASPNETCORE_ENVIRONMENT: Development
+
+  - name: worker
+    dockerfile: ./worker/Dockerfile
+    depends_on:
+      - primary-db
+      - task-queue
+
+# ── Lambda functions (container-based, managed by LocalStack) ──
+lambdas:
+  - name: proc-uploads
+    dockerfile: ./functions/proc-uploads/Dockerfile
+    handler: app.handler
+    memory: 512
+    timeout: 30
+    environment:
+      LOG_LEVEL: debug
+    depends_on:
+      - uploads-bucket
+    events:
+      on-upload:
+        type: s3
+        bucket: uploads-bucket
+        s3_events:
+          - s3:ObjectCreated:*
+      on-failure:
+        type: sqs
+        queue: dlq-queue
+        batch_size: 10
+      on-notify:
+        type: sns
+        topic: event-bus
+
+  - name: sched-fn
+    dockerfile: ./functions/sched-fn/Dockerfile
+    handler: ScheduledTask::Function
+    environment:
+      SCHEDULE: "rate(5 minutes)"
+
+# ── Managed databases ─────────────────────────────────────────
+datastores:
+  - type: aurora-mysql
+    version: "8.0"
+    name: primary-db
+    schema: ./db/schema.sql
+
+  - type: rds-postgres
+    version: "15"
+    name: anlytcs-db
+
+# ── AWS resources (provisioned in LocalStack) ─────────────────
+resources:
+  s3:
+    - name: ctum-bucket
+      param_name: CtumBucketName
+    - name: uploads-bucket
+      param_name: UploadsBucketName
+
+  sqs:
+    - name: task-queue
+      param_name: TaskQueueUrl
+      dlq: true
+    - name: dlq-queue
+      param_name: DlqQueueUrl
+
+  sns:
+    - name: event-bus
+      param_name: EventBusSnsTopicArn
