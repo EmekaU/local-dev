@@ -19,22 +19,41 @@ public class Executor
 
     /// <summary>Runs every layer in order, with steps inside each layer
     /// executing concurrently.</summary>
-    public async Task ExecuteAsync(Plan.Plan plan, CancellationToken ct = default)
+    /// <param name="continueOnError">When true, individual step failures
+    /// are caught and collected rather than thrown. Use for teardown.</param>
+    public async Task ExecuteAsync(Plan.Plan plan,
+        IProgress<PlanStep>? progress = null,
+        bool continueOnError = false,
+        CancellationToken ct = default)
     {
         foreach (var layer in plan.Layers)
         {
-            var tasks = layer.Steps.Select(step => RunStepAsync(step, ct));
+            var tasks = layer.Steps.Select(step =>
+                RunStepAsync(step, progress, continueOnError, ct));
             await Task.WhenAll(tasks);
         }
     }
 
-    private Task RunStepAsync(PlanStep step, CancellationToken ct) => step switch
+    private async Task RunStepAsync(PlanStep step,
+        IProgress<PlanStep>? progress, bool continueOnError, CancellationToken ct)
     {
-        StartServiceStep s => _services[s.Name].StartAsync(ct),
-        StopServiceStep s => _services[s.Name].StopAsync(ct),
-        CreateBucketStep s => _resources[s.Name].CreateAsync(ct),
-        CreateQueueStep s => _resources[s.Name].CreateAsync(ct),
-        CreateTopicStep s => _resources[s.Name].CreateAsync(ct),
-        _ => throw new InvalidOperationException($"Unknown step type: {step.GetType().Name}")
-    };
+        progress?.Report(step);
+        try
+        {
+            await (step switch
+            {
+                StartServiceStep s => _services[s.Name].StartAsync(ct),
+                StopServiceStep s => _services[s.Name].StopAsync(ct),
+                CreateBucketStep s => _resources[s.Name].CreateAsync(ct),
+                CreateQueueStep s => _resources[s.Name].CreateAsync(ct),
+                CreateTopicStep s => _resources[s.Name].CreateAsync(ct),
+                _ => throw new InvalidOperationException($"Unknown step type: {step.GetType().Name}")
+            });
+        }
+        catch when (continueOnError)
+        {
+            // Swallow individual failures during teardown — one stuck
+            // container should never prevent the rest from tearing down.
+        }
+    }
 }

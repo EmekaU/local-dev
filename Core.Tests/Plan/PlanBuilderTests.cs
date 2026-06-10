@@ -145,10 +145,27 @@ public class PlanBuilderTests
         var plan = PlanBuilder.BuildDown([api, db], []);
 
         Assert.Equal(2, plan.Layers.Count);
-        // layer 0: api (stopped first)
+        // layer 0: api stopped first — and it must be a STOP step, not start
         Assert.Equal("api", plan.Layers[0].Steps[0].Name);
+        Assert.IsType<StopServiceStep>(plan.Layers[0].Steps[0]);
         // layer 1: db
         Assert.Equal("db", plan.Layers[1].Steps[0].Name);
+        Assert.IsType<StopServiceStep>(plan.Layers[1].Steps[0]);
+    }
+
+    [Fact]
+    public void BuildDown_DropsResourceSteps()
+    {
+        var api = new StubService("api", ["db", "uploads"]);
+        var db = new StubService("db");
+        var s3 = new StubResource("uploads", "s3");
+
+        var plan = PlanBuilder.BuildDown([api, db], [s3]);
+
+        // Only service stop-steps survive; resources are torn down with LocalStack.
+        var steps = plan.Layers.SelectMany(l => l.Steps).ToList();
+        Assert.All(steps, s => Assert.IsType<StopServiceStep>(s));
+        Assert.Equal(["api", "db"], steps.Select(s => s.Name));
     }
 
     [Fact]

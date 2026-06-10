@@ -40,6 +40,11 @@ public class EcsComponent
     [YamlMember(Alias = "depends_on")]
     public List<string> DependsOn { get; set; } = [];
 
+    /// <summary>Optional HTTP endpoint for Docker healthcheck
+    /// (e.g. "health" or "healthz"). Omitted if empty.</summary>
+    [YamlMember(Alias = "health_endpoint")]
+    public string HealthEndpoint { get; set; } = string.Empty;
+
     [YamlMember(Alias = "env")]
     public Dictionary<string, string> Env { get; set; } = [];
 }
@@ -62,6 +67,12 @@ public class LambdaFunction
     /// </summary>
     [YamlMember(Alias = "handler")]
     public string Handler { get; set; } = string.Empty;
+
+    [YamlMember(Alias = "memory")]
+    public int Memory { get; set; }
+
+    [YamlMember(Alias = "timeout")]
+    public int Timeout { get; set; }
 
     [YamlMember(Alias = "environment")]
     public Dictionary<string, string> Environment { get; set; } = [];

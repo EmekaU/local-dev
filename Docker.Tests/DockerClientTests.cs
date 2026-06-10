@@ -192,6 +192,41 @@ public class DockerClientTests
         Assert.Null(p.Healthcheck);
     }
 
+    [Fact]
+    public void ToCreateParameters_WithAliases_SetsPrimaryNetworkEndpointAliases()
+    {
+        var spec = new DockerContainerSpec
+        {
+            Name = "localdev-proj-primary-db",
+            Image = "postgres:16",
+            Networks = ["localdev-proj", "localdev-shared"],
+            Aliases = ["primary-db"]
+        };
+
+        var p = DockerClient.ToCreateParameters(spec);
+
+        // Primary network is NetworkMode; its aliases ride on NetworkingConfig.
+        Assert.Equal("localdev-proj", p.HostConfig.NetworkMode);
+        Assert.NotNull(p.NetworkingConfig);
+        var endpoint = Assert.Contains("localdev-proj", p.NetworkingConfig.EndpointsConfig);
+        Assert.Equal(["primary-db"], endpoint.Aliases);
+    }
+
+    [Fact]
+    public void ToCreateParameters_NoAliases_NullNetworkingConfig()
+    {
+        var spec = new DockerContainerSpec
+        {
+            Name = "api",
+            Image = "alpine",
+            Networks = ["localdev-proj"]
+        };
+
+        var p = DockerClient.ToCreateParameters(spec);
+
+        Assert.Null(p.NetworkingConfig);
+    }
+
     // ── ToContainerInfo ────────────────────────────────────────
 
     [Fact]

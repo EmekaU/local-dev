@@ -1,4 +1,5 @@
 using Localdev.Docker;
+using Localdev.LocalStack;
 using Localdev.Observe;
 using Moq;
 
@@ -7,14 +8,22 @@ namespace Localdev.Core.Tests.Observe;
 public class ObserverTests
 {
     private readonly Mock<IDockerClient> _docker = new();
+    private readonly Mock<ILocalStackInspector> _inspector = new();
+
+    public ObserverTests()
+    {
+        _inspector
+            .Setup(i => i.ListResourcesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+    }
 
     [Fact]
     public async Task ObserveAsync_NoContainers_ReturnsEmptyState()
     {
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         var state = await observer.ObserveAsync("my-project");
 
         Assert.Equal("my-project", state.Project);
@@ -25,7 +34,7 @@ public class ObserverTests
     [Fact]
     public async Task ObserveAsync_RunningContainer_MapsServiceState()
     {
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([
                 new ContainerInfo
                 {
@@ -42,7 +51,7 @@ public class ObserverTests
                 }
             ]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         var state = await observer.ObserveAsync("my-project");
 
         var svc = Assert.Single(state.Services);
@@ -56,7 +65,7 @@ public class ObserverTests
     [Fact]
     public async Task ObserveAsync_StoppedContainer_RunningFalse()
     {
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([
                 new ContainerInfo
                 {
@@ -69,7 +78,7 @@ public class ObserverTests
                 }
             ]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         var state = await observer.ObserveAsync("p");
 
         Assert.False(state.Services[0].Running);
@@ -78,7 +87,7 @@ public class ObserverTests
     [Fact]
     public async Task ObserveAsync_UnhealthyContainer_HealthyFalse()
     {
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([
                 new ContainerInfo
                 {
@@ -91,7 +100,7 @@ public class ObserverTests
                 }
             ]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         var state = await observer.ObserveAsync("p");
 
         Assert.False(state.Services[0].Healthy);
@@ -100,12 +109,12 @@ public class ObserverTests
     [Fact]
     public async Task ObserveAsync_MissingLabels_FallsBackToContainerName()
     {
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([
                 new ContainerInfo { Id = "x", Name = "localdev-p-api", State = "running", Labels = null }
             ]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         var state = await observer.ObserveAsync("p");
 
         Assert.Equal("localdev-p-api", state.Services[0].Name);
@@ -115,7 +124,7 @@ public class ObserverTests
     [Fact]
     public async Task ObserveAsync_NoExposedPort_NullHostPort()
     {
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([
                 new ContainerInfo
                 {
@@ -128,7 +137,7 @@ public class ObserverTests
                 }
             ]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         var state = await observer.ObserveAsync("p");
 
         Assert.Null(state.Services[0].HostPort);
@@ -138,11 +147,11 @@ public class ObserverTests
     public async Task ObserveAsync_FiltersByProjectLabel()
     {
         Dictionary<string, string>? captured = null;
-        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()))
-            .Callback<Dictionary<string, string>?, CancellationToken>((f, _) => captured = f)
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<Dictionary<string, string>?, string?, CancellationToken>((f, _, _) => captured = f)
             .ReturnsAsync([]);
 
-        var observer = new Observer(_docker.Object);
+        var observer = new Observer(_docker.Object, _inspector.Object);
         await observer.ObserveAsync("project-a");
 
         Assert.NotNull(captured);

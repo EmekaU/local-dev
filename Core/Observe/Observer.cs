@@ -1,10 +1,11 @@
 using Localdev.Docker;
+using Localdev.LocalStack;
 
 namespace Localdev.Observe;
 
-/// <summary>Reconstructs running state from Docker labels. Stateless —
-/// queries Docker on every call so the tool never holds stale state.</summary>
-public class Observer(IDockerClient docker)
+/// <summary>Reconstructs running state from Docker labels and LocalStack. Stateless —
+/// queries Docker and LocalStack on every call so the tool never holds stale state.</summary>
+public class Observer(IDockerClient docker, ILocalStackInspector localStack)
 {
     /// <summary>Returns the observed state for <paramref name="project"/>.</summary>
     public async Task<State> ObserveAsync(string project, CancellationToken ct = default)
@@ -15,7 +16,7 @@ public class Observer(IDockerClient docker)
             [Labels.Project] = project
         };
 
-        var containers = await docker.ListContainersAsync(filters, ct);
+        var containers = await docker.ListContainersAsync(filters, ct: ct);
 
         var services = containers.Select(c => new ServiceState
         {
@@ -30,7 +31,7 @@ public class Observer(IDockerClient docker)
         {
             Project = project,
             Services = services,
-            Resources = [] // stubbed until LocalStack library exists
+            Resources = await localStack.ListResourcesAsync(ct)
         };
     }
 }

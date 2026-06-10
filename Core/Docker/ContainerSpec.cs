@@ -14,6 +14,12 @@ public sealed record ContainerSpec
 
     public List<VolumeMount>? Volumes { get; init; }
     public List<string>? Networks { get; init; }
+
+    /// <summary>Extra DNS names for this container on every network it joins.
+    /// Lets other containers reach it by a short, stable name (e.g. "primary-db"
+    /// or "localstack") instead of its full container name.</summary>
+    public List<string>? Aliases { get; init; }
+
     public Dictionary<string, string>? Labels { get; init; }
     public ContainerHealthcheck? Healthcheck { get; init; }
 }

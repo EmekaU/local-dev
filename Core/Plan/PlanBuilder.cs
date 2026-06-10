@@ -17,15 +17,22 @@ public static class PlanBuilder
             : new Plan(layers.Select(l => new PlanLayer(l)).ToList());
     }
 
-    /// <summary>Builds a down plan by reversing <see cref="BuildUp"/>.
-    /// Dependents stop before their dependencies.</summary>
+    /// <summary>Builds a down plan by reversing the up dependency order so
+    /// dependents stop before their dependencies. Only services are torn down
+    /// here — resources live in LocalStack, which is stopped separately — so
+    /// each <see cref="StartServiceStep"/> becomes a <see cref="StopServiceStep"/>
+    /// and resource steps are dropped.</summary>
     public static Plan BuildDown(
         IReadOnlyList<IService> services, IReadOnlyList<IResource> resources)
     {
         var up = BuildUp(services, resources);
         var reversed = up.Layers
             .Reverse()
-            .Select(layer => new PlanLayer(layer.Steps.Reverse().ToList()))
+            .Select(layer => new PlanLayer(layer.Steps
+                .OfType<StartServiceStep>()
+                .Select(PlanStep (s) => new StopServiceStep(s.Name))
+                .ToList()))
+            .Where(layer => layer.Steps.Count > 0)
             .ToList();
         return new Plan(reversed);
     }
@@ -49,7 +56,7 @@ public static class PlanBuilder
     private static PlanStep BuildResourceStep(IResource res) => res switch
     {
         { Type: "s3" } => new CreateBucketStep(res.Name, res.Name),
-        { Type: "sqs" } => new CreateQueueStep(res.Name, res.Name, Dlq: false),
+        { Type: "sqs" } => new CreateQueueStep(res.Name, res.Name),
         { Type: "sns" } => new CreateTopicStep(res.Name, res.Name),
         _ => throw new InvalidOperationException($"Unknown resource type: {res.Type}")
     };
