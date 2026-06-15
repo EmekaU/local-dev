@@ -44,7 +44,6 @@ public class ExecutorTests
     [Fact]
     public async Task ExecuteAsync_MultipleLayers_RunsSequentially()
     {
-        // api depends on db — db must finish before api starts
         var order = new List<string>();
         var db = new TrackedService("db", () => order.Add("db"));
         var api = new TrackedService("api", () => order.Add("api"), ["db"]);
@@ -69,12 +68,10 @@ public class ExecutorTests
 
         var execution = executor.ExecuteAsync(plan);
 
-        // Both should have started before either completes
         await Task.Delay(100);
         Assert.True(a.StartCalled);
         Assert.True(b.StartCalled);
 
-        // Release and await completion
         tcs.SetResult();
         await execution;
     }
@@ -126,8 +123,6 @@ public class ExecutorTests
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => executor.ExecuteAsync(plan));
     }
-
-    // ── test doubles ───────────────────────────────────────────
 
     private sealed record UnknownStep(string Name) : PlanStep(Name);
 

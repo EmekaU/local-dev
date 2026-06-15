@@ -14,7 +14,7 @@ public static class Translator
 {
     public static IReadOnlyList<IService> Services(
         LocaldevConfig cfg, string projectRoot, IDockerClient docker,
-        ILocalStackGateway localStack,
+        IFunctionGateway functions,
         Microsoft.Extensions.Logging.ILogger? logger = null)
     {
         var services = new List<IService>();
@@ -23,20 +23,21 @@ public static class Translator
         foreach (var ds in cfg.Datastores)
             services.Add(new DatastoreService(ds, projectRoot, cfg.Project, docker, logger));
         foreach (var lambda in cfg.Lambdas)
-            services.Add(new LambdaService(lambda, cfg.Project, docker, localStack, logger));
+            services.Add(new LambdaService(lambda, cfg.Project, docker, functions, logger));
         return services;
     }
 
     public static IReadOnlyList<IResource> Resources(
-        LocaldevConfig cfg, ILocalStackGateway localStack)
+        LocaldevConfig cfg,
+        IBucketGateway buckets, IQueueGateway queues, ITopicGateway topics)
     {
         var resources = new List<IResource>();
         foreach (var s3 in cfg.Resources.S3)
-            resources.Add(new S3BucketResource(s3, localStack));
+            resources.Add(new S3BucketResource(s3, buckets));
         foreach (var sqs in cfg.Resources.SQS)
-            resources.Add(new SqsQueueResource(sqs, localStack));
+            resources.Add(new SqsQueueResource(sqs, queues));
         foreach (var sns in cfg.Resources.SNS)
-            resources.Add(new SnsTopicResource(sns, localStack));
+            resources.Add(new SnsTopicResource(sns, topics));
         return resources;
     }
 

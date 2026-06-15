@@ -45,8 +45,6 @@ public sealed record ProjectState
 
     public static ProjectState Empty(string project) => new() { Project = project };
 
-    // ── Persistence ────────────────────────────────────────────
-
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,

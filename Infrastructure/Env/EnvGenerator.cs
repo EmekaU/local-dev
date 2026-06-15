@@ -42,7 +42,6 @@ public static class EnvGenerator
             }
         }
 
-        // Add LocalStack endpoints
         env.TryAdd("LOCALSTACK_ENDPOINT", "http://localhost:4566");
         env.TryAdd("AWS_ENDPOINT_URL", "http://localhost:4566");
         env.TryAdd("AWS_DEFAULT_REGION", "us-east-1");

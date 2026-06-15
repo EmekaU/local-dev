@@ -119,7 +119,6 @@ public class EnvGeneratorTests
         var svc = new StubHostService("db");
         var env = EnvGenerator.GenerateHostEnv([svc], new Dictionary<string, int>());
 
-        // No assigned port → default (container) contribution.
         Assert.Equal("db", env["DB_HOST"]);
         Assert.Equal("5432", env["DB_PORT"]);
     }
@@ -140,8 +139,6 @@ public class EnvGeneratorTests
         public IReadOnlyDictionary<string, string> GetEnvContribution() => contribution;
     }
 
-    // Mirrors a datastore: container view = alias on container port;
-    // host view = localhost on the assigned host port.
     private sealed class StubHostService(string name) : IService, IHostEnvContributor
     {
         public string Name => name;

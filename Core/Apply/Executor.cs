@@ -2,8 +2,8 @@ using Localdev.Plan;
 
 namespace Localdev.Apply;
 
-/// <summary>Executes a <see cref="Plan"/> against running services and
-/// resources. Layers run sequentially; steps within a layer run in parallel.</summary>
+/// <summary>Executes a <see cref="Plan"/> against services and resources, running
+/// layers sequentially and the steps within each layer in parallel.</summary>
 public class Executor
 {
     private readonly Dictionary<string, IService> _services;
@@ -17,10 +17,8 @@ public class Executor
         _resources = resources.ToDictionary(r => r.Name);
     }
 
-    /// <summary>Runs every layer in order, with steps inside each layer
-    /// executing concurrently.</summary>
-    /// <param name="continueOnError">When true, individual step failures
-    /// are caught and collected rather than thrown. Use for teardown.</param>
+    /// <summary>Runs every layer of the plan in order. When <paramref name="continueOnError"/>
+    /// is <see langword="true"/>, step failures are swallowed rather than thrown.</summary>
     public async Task ExecuteAsync(Plan.Plan plan,
         IProgress<PlanStep>? progress = null,
         bool continueOnError = false,
@@ -47,13 +45,12 @@ public class Executor
                 CreateBucketStep s => _resources[s.Name].CreateAsync(ct),
                 CreateQueueStep s => _resources[s.Name].CreateAsync(ct),
                 CreateTopicStep s => _resources[s.Name].CreateAsync(ct),
+                DeleteResourceStep s => _resources[s.Name].DeleteAsync(ct),
                 _ => throw new InvalidOperationException($"Unknown step type: {step.GetType().Name}")
             });
         }
         catch when (continueOnError)
         {
-            // Swallow individual failures during teardown — one stuck
-            // container should never prevent the rest from tearing down.
         }
     }
 }

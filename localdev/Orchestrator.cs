@@ -18,7 +18,7 @@ public class Orchestrator
 {
     private readonly IDockerClient _docker;
     private readonly LocalStackManager _localStack;
-    private readonly ILocalStackGateway _gateway;
+    private readonly LocalStackProvider _provider;
     private readonly Observer _observer;
     private readonly ILogger _logger;
 
@@ -26,9 +26,8 @@ public class Orchestrator
     {
         _docker = docker;
         _localStack = new LocalStackManager(docker, logger);
-        var localStackClient = new LocalStackClient(logger);
-        _gateway = localStackClient;
-        _observer = new Observer(docker, localStackClient);
+        _provider = new LocalStackProvider(logger);
+        _observer = new Observer(docker, _provider.Inspector);
         _logger = logger ?? NullLogger.Instance;
     }
 
@@ -40,10 +39,6 @@ public class Orchestrator
         IProgress<OrchestratorStep>? progress = null,
         CancellationToken ct = default)
     {
-        void Report(string phase, string detail, OrchestratorStepStatus status) =>
-            progress?.Report(new OrchestratorStep(phase, detail, status));
-
-        // Discover and load config once
         var configPath = ConfigDiscover.Discover(startDir ?? ".");
         Report("Config", "Loading...", OrchestratorStepStatus.Running);
         var config = ConfigParser.Load(configPath);
@@ -54,24 +49,19 @@ public class Orchestrator
 
         var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
 
-        // Ensure project network
         Report("Network", "Creating...", OrchestratorStepStatus.Running);
         var projectNetwork = Naming.Network(config.Project);
         await _docker.EnsureNetworkAsync(projectNetwork,
             Labels.ProjectLabels(config.Project, "0.0.0"), ct);
         Report("Network", projectNetwork, OrchestratorStepStatus.Done);
 
-        // Start shared LocalStack (refcounted)
         Report("LocalStack", "Starting...", OrchestratorStepStatus.Running);
         await _localStack.StartAsync(ct);
         Report("LocalStack", "Ready", OrchestratorStepStatus.Done);
 
-        // Translate config to domain types
-        var services = Translator.Services(config, projectRoot, _docker, _gateway, _logger);
-        var resources = Translator.Resources(config, _gateway);
+        var services = Translator.Services(config, projectRoot, _docker, _provider.Functions, _logger);
+        var resources = Translator.Resources(config, _provider.Buckets, _provider.Queues, _provider.Topics);
 
-        // Diff desired vs observed — skip already-running services.
-        // Also check cached state for config drift (stale .env, etc.).
         var observed = await _observer.ObserveAsync(config.Project, ct);
         var runningNames = new HashSet<string>(
             observed.Services.Where(s => s.Running).Select(s => s.Name));
@@ -95,8 +85,6 @@ public class Orchestrator
         if (configChanged)
             _logger.LogInformation("Config changed — regenerating .env and restarting affected services");
 
-        // Build and execute plan — dependency ordering via topological sort,
-        // parallel execution within each layer.
         Report("Plan", "Building execution plan...", OrchestratorStepStatus.Running);
         var plan = PlanBuilder.BuildUp(toStart, toCreate);
         var executor = new Executor(toStart, toCreate);
@@ -124,27 +112,20 @@ public class Orchestrator
             throw;
         }
 
-        // Mark all planned steps as done
         foreach (var svc in toStart)
             Report(svc.Name, "Started", OrchestratorStepStatus.Done);
         foreach (var res in toCreate)
             Report(res.Name, "Created", OrchestratorStepStatus.Done);
 
-        // Wait for healthy
         Report("Health", "Waiting for services to become healthy...", OrchestratorStepStatus.Running);
         await WaitForHealthy(toStart, ct);
         Report("Health", "All services healthy", OrchestratorStepStatus.Done);
 
-        // Observe final state once — gives us the dynamically-assigned host
-        // ports needed for the host-facing .env, and feeds drift detection.
         var finalState = await _observer.ObserveAsync(config.Project, ct);
         var hostPorts = finalState.Services
             .Where(s => s.HostPort is not null)
             .ToDictionary(s => s.Name, s => s.HostPort!.Value);
 
-        // Generate env files. The host .env reaches datastores at
-        // localhost:<assigned-port>; .env.container reaches them by alias on the
-        // container port (and LocalStack at http://localstack:4566).
         Report("Env", "Generating .env...", OrchestratorStepStatus.Running);
         var contributors = Translator.EnvContributors(services, resources);
         var hostEnv = EnvGenerator.GenerateHostEnv(contributors, hostPorts);
@@ -153,11 +134,14 @@ public class Orchestrator
         await EnvGenerator.WriteContainerEnvAsync(projectRoot, containerEnv, ct);
         Report("Env", ".env written", OrchestratorStepStatus.Done);
 
-        // Persist state with config hash for drift detection
         var projectState = ProjectState.FromObserverState(finalState, configHash);
         await projectState.SaveAsync(projectRoot, ct);
 
         _logger.LogInformation("Project {Project} is up", config.Project);
+        return;
+
+        void Report(string phase, string detail, OrchestratorStepStatus status) =>
+            progress?.Report(new OrchestratorStep(phase, detail, status));
     }
 
     /// <summary>Tears a project down. Idempotent. Stops containers,
@@ -176,10 +160,9 @@ public class Orchestrator
 
         var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
 
-        var services = Translator.Services(config, projectRoot, _docker, _gateway, _logger);
-        var resources = Translator.Resources(config, _gateway);
+        var services = Translator.Services(config, projectRoot, _docker, _provider.Functions, _logger);
+        var resources = Translator.Resources(config, _provider.Buckets, _provider.Queues, _provider.Topics);
 
-        // Build and execute reverse plan — dependents stop before dependencies
         var plan = PlanBuilder.BuildDown(services, resources);
         var executor = new Executor(services, resources);
 
@@ -195,7 +178,6 @@ public class Orchestrator
             failures.Add(ex.Message);
         }
 
-        // Remove project network (best-effort)
         try
         {
             var projectNetwork = Naming.Network(config.Project);
@@ -206,7 +188,6 @@ public class Orchestrator
             _logger.LogWarning(ex, "Failed to remove project network");
         }
 
-        // Decrement LocalStack refcount — stops if last project
         try
         {
             await _localStack.StopAsync(ct);
@@ -227,7 +208,6 @@ public class Orchestrator
             _logger.LogInformation("Project {Project} torn down", config.Project);
         }
 
-        // Clear persisted state
         try
         {
             var state = ProjectState.Empty(config.Project);
@@ -248,15 +228,6 @@ public class Orchestrator
         return await _observer.ObserveAsync(config.Project, ct);
     }
 
-    /// <summary>Flushes cached state and reloads from Docker labels.</summary>
-    public async Task<State> RefreshStatusAsync(
-        string project, CancellationToken ct = default)
-    {
-        return await _observer.ObserveAsync(project, ct);
-    }
-
-    // ── helpers ────────────────────────────────────────────────
-
     private static string ComputeConfigHash(string configPath)
     {
         try
@@ -267,7 +238,7 @@ public class Orchestrator
         }
         catch
         {
-            return string.Empty; // best-effort
+            return string.Empty;
         }
     }
 

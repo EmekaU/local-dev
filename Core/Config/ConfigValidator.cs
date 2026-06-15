@@ -122,7 +122,7 @@ public static partial class ConfigValidator
         }
     }
 
-    private static void ValidateLambdaEvents(
+    private static void  ValidateLambdaEvents(
         string lambdaName, Dictionary<string, LambdaEvent> events,
         Resources resources, List<string> errors)
     {
@@ -185,6 +185,6 @@ public static partial class ConfigValidator
         }
     }
 
-    [GeneratedRegex(@"^[a-z](?:[a-z0-9-]{0,12}[a-z0-9])?$", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^[a-z](?:[a-z0-9-]{0,16}[a-z0-9])?$", RegexOptions.Compiled)]
     private static partial Regex GetNameRegex();
 }

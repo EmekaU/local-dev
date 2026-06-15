@@ -1,55 +1,53 @@
 namespace Localdev.Docker;
 
-/// <summary>The Docker operations localdev needs. Narrow interface
-/// for testability — callers never depend on Docker.DotNet directly.</summary>
+/// <summary>The narrow set of Docker operations localdev needs. Implemented once
+/// in the Docker assembly; consumers depend only on this seam.</summary>
 public interface IDockerClient
 {
-    /// <summary>Verifies the Docker daemon is reachable.</summary>
+    /// <summary>Verifies the Docker daemon is reachable, throwing if it is not.</summary>
     Task PingAsync(CancellationToken ct = default);
 
-    /// <summary>Returns the Docker server version string.</summary>
+    /// <summary>Returns the Docker server version.</summary>
     Task<string> GetVersionAsync(CancellationToken ct = default);
 
+    /// <summary>Creates and starts a container, attaching any extra networks, and
+    /// returns its id.</summary>
     Task<string> CreateContainerAsync(ContainerSpec spec, CancellationToken ct = default);
+
+    /// <summary>Stops the container, or does nothing if it is missing or already stopped.</summary>
     Task StopContainerAsync(string name, CancellationToken ct = default);
+
+    /// <summary>Force-removes the container, or does nothing if it is already gone.</summary>
     Task RemoveContainerAsync(string name, CancellationToken ct = default);
+
+    /// <summary>Lists containers, optionally filtered by label and name.</summary>
     Task<List<ContainerInfo>> ListContainersAsync(
         Dictionary<string, string>? labelFilters = null,
         string? nameFilter = null,
         CancellationToken ct = default);
 
+    /// <summary>Pulls an image from its registry.</summary>
     Task PullImageAsync(string image, CancellationToken ct = default);
+
+    /// <summary>Builds an image from a Dockerfile in the given context directory.</summary>
     Task BuildImageAsync(string contextDir, string dockerfile, string tag,
         CancellationToken ct = default);
+
+    /// <summary>Determines whether an image exists locally.</summary>
     Task<bool> ImageExistsAsync(string image, CancellationToken ct = default);
 
+    /// <summary>Creates the network if it does not already exist.</summary>
     Task EnsureNetworkAsync(string name, Dictionary<string, string>? labels = null,
         CancellationToken ct = default);
+
+    /// <summary>Removes the network, or does nothing if it is already gone.</summary>
     Task RemoveNetworkAsync(string name, CancellationToken ct = default);
-    Task AttachContainerToNetworkAsync(string container, string network,
-        CancellationToken ct = default);
 
-    Task EnsureVolumeAsync(string name, Dictionary<string, string>? labels = null,
-        CancellationToken ct = default);
-    Task RemoveVolumeAsync(string name, CancellationToken ct = default);
-
-    /// <summary>Streams container logs as lines. For follow, the stream
-    /// remains open until the container exits or cancellation is requested.</summary>
-    IAsyncEnumerable<string> StreamLogsAsync(string name, bool follow,
-        CancellationToken ct = default);
-
-    /// <summary>Equivalent to `docker cp` — copies a local file into
-    /// <paramref name="containerPath"/> inside the container.</summary>
+    /// <summary>Copies a local file into a directory inside the container.</summary>
     Task CopyFileToContainerAsync(string containerName, string localPath,
         string containerPath, CancellationToken ct = default);
 
-    /// <summary>Equivalent to `docker exec`. Runs <paramref name="command"/>
-    /// in the container and returns the exit code.</summary>
+    /// <summary>Runs a command in the container and returns its exit code.</summary>
     Task<long> ExecAsync(string containerName, string[] command,
-        CancellationToken ct = default);
-
-    /// <summary>Equivalent to `docker exec -it`. Runs an interactive command
-    /// with stdin/stdout/stderr connected to the console. Returns exit code.</summary>
-    Task<long> ExecInteractiveAsync(string containerName, string[] command,
         CancellationToken ct = default);
 }

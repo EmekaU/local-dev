@@ -6,9 +6,9 @@ namespace Localdev.Resources;
 internal sealed class SnsTopicResource : IResource, IEnvContributor
 {
     private readonly SNSTopic _cfg;
-    private readonly ILocalStackGateway _localStack;
+    private readonly ITopicGateway _localStack;
 
-    public SnsTopicResource(SNSTopic cfg, ILocalStackGateway localStack)
+    public SnsTopicResource(SNSTopic cfg, ITopicGateway localStack)
     {
         _cfg = cfg;
         _localStack = localStack;
@@ -29,7 +29,6 @@ internal sealed class SnsTopicResource : IResource, IEnvContributor
         if (string.IsNullOrEmpty(_cfg.ParamName))
             return new Dictionary<string, string>();
 
-        // LocalStack's account/region are fixed, so the ARN is deterministic.
         var arn = $"arn:aws:sns:us-east-1:000000000000:{_cfg.Name}";
         return new Dictionary<string, string> { [_cfg.ParamName] = arn };
     }

@@ -81,8 +81,8 @@ the CLI.
 |------------------|-----------------------|-----------------------|----------------|
 | **Core**         | `Localdev`            | YamlDotNet            | Interfaces, domain records, config parsing/validation, planning, execution, observation. No Docker or AWS SDK. |
 | **Docker**       | `Localdev.Docker`     | Core, Docker.DotNet   | The one concrete `IDockerClient` implementation. |
-| **LocalStack**   | `Localdev.LocalStack` | Core, AWS SDK         | The one concrete `ILocalStackGateway`/`ILocalStackInspector` implementation (`LocalStackClient`); owns all AWS SDK usage. |
-| **Infrastructure** | `Localdev`          | Core                  | Concrete `IService`/`IResource` types, translation, env generation, LocalStack container management. No AWS SDK. |
+| **LocalStack**   | `Localdev.LocalStack` | Core, AWS SDK         | The concrete cloud backend: one module per capability seam (`S3Gateway`, `SqsGateway`, `SnsGateway`, `LambdaGateway`, `LocalStackInspector`), bundled by `LocalStackProvider`. Also owns the LocalStack container lifecycle (`LocalStackManager`). Owns all AWS SDK usage. |
+| **Infrastructure** | `Localdev`          | Core                  | Concrete `IService`/`IResource` types, translation, env generation. No AWS SDK. |
 | **localdev**     | `Localdev`            | Core, Docker, LocalStack, Infra | The executable: CLI parsing, the `Orchestrator` composition root, terminal rendering (Spectre.Console). |
 
 ```
@@ -101,10 +101,12 @@ the CLI.
 Key consequences of this layout:
 
 - **Infrastructure references neither Docker nor the AWS SDK.** Concrete services
-  and resources depend only on the `IDockerClient` and `ILocalStackGateway`
-  *interfaces* (in Core). The executable injects the real `DockerClient` and
-  `LocalStackClient`. The AWS SDK is sealed inside the LocalStack assembly — this
-  is the exact symmetry of how Docker.DotNet is sealed inside the Docker assembly.
+  and resources depend only on the `IDockerClient` and the per-capability gateway
+  *interfaces* (`IBucketGateway`, `IQueueGateway`, `ITopicGateway`,
+  `IFunctionGateway` — all in Core). The executable injects the real `DockerClient`
+  and the `LocalStackProvider`'s modules. The AWS SDK is sealed inside the
+  LocalStack assembly — this is the exact symmetry of how Docker.DotNet is sealed
+  inside the Docker assembly.
 - **Core is pure.** Planning, execution, and observation have no third-party
   dependency beyond YAML parsing, so the bulk of the logic is trivially testable.
 - **`internal` types stay internal.** `DatastoreService`, `LambdaService`, and
@@ -130,15 +132,18 @@ thing is a database, an ECS container, or a Lambda.
 | `IResource` | `Core/IResource.cs` | Declarative state inside LocalStack (S3/SQS/SNS). No container lifecycle of its own — it exists or it doesn't. `CreateAsync` / `DeleteAsync`. |
 | `IEnvContributor` | `Core/IEnvContributor.cs` | Optional capability: "I contribute environment variables." Discovered by type-check, not required of every service. |
 | `IHostEnvContributor` | `Core/IHostEnvContributor.cs` | Refines `IEnvContributor` for things whose host-facing values depend on a runtime-assigned host port (datastores). Returns the `localhost:<published-port>` view. |
-| `ILogProvider` | `Core/ILogProvider.cs` | Optional capability: "I can stream logs." Used by `localdev logs`. |
 | `IDockerClient` | `Core/Docker/IDockerClient.cs` | The narrow set of Docker operations the tool needs. Implemented once in the Docker assembly. |
-| `ILocalStackGateway` | `Core/LocalStack/ILocalStackGateway.cs` | The narrow set of LocalStack provisioning operations (create/delete buckets, queues, topics; register Lambdas; wire S3/SQS/SNS triggers). AWS-SDK-free. Implemented once in the LocalStack assembly. |
+| `IBucketGateway` | `Core/LocalStack/IBucketGateway.cs` | Object-store provisioning (S3): create/delete buckets. AWS-SDK-free. |
+| `IQueueGateway` | `Core/LocalStack/IQueueGateway.cs` | Message-queue provisioning (SQS): create/delete queues, optional DLQ. AWS-SDK-free. |
+| `ITopicGateway` | `Core/LocalStack/ITopicGateway.cs` | Pub/sub topic provisioning (SNS): create/delete topics. AWS-SDK-free. |
+| `IFunctionGateway` | `Core/LocalStack/IFunctionGateway.cs` | Container-based function provisioning (Lambda) plus S3/SQS/SNS trigger wiring. AWS-SDK-free. |
 | `ILocalStackInspector` | `Core/LocalStack/ILocalStackInspector.cs` | Read-only seam for the observer: "what resources actually exist in LocalStack?" Implemented once in the LocalStack assembly. |
+| `LocalStackDefaults` | `Core/LocalStack/LocalStackDefaults.cs` | Fixed coordinates of the shared LocalStack instance (container name, network, image, port). Domain facts, so Infrastructure services can attach to the shared network without depending on the LocalStack assembly. |
 
 **Optional capabilities are discovered by type-checking**, e.g.
-`if (svc is ILogProvider lp)`. This keeps the base interfaces minimal — a
-worker service that produces no logs and no env vars simply doesn't implement
-those interfaces, and the orchestrator skips it automatically.
+`if (svc is IEnvContributor ec)`. This keeps the base interfaces minimal — a
+worker service that contributes no env vars simply doesn't implement that
+interface, and the orchestrator skips it automatically.
 
 Supporting domain records (also in Core): `ContainerSpec` / `VolumeMount` /
 `ContainerHealthcheck` / `ContainerInfo` (`Core/Docker/ContainerSpec.cs`)
@@ -153,8 +158,8 @@ objects. When a new service or resource type is added, this file is the single
 point of change; everything downstream is interface-driven.
 
 ```
-Config.Ecs[]        ──► EcsService        (IService, ILogProvider)
-Config.Datastores[] ──► DatastoreService  (IService, IEnvContributor, IHostEnvContributor, ILogProvider)
+Config.Ecs[]        ──► EcsService        (IService)
+Config.Datastores[] ──► DatastoreService  (IService, IEnvContributor, IHostEnvContributor)
 Config.Lambdas[]    ──► LambdaService     (IService, IEnvContributor)
 Config.Resources.S3[]  ──► S3BucketResource  (IResource, IEnvContributor)
 Config.Resources.SQS[] ──► SqsQueueResource  (IResource, IEnvContributor)
@@ -351,39 +356,49 @@ crash) are reflected immediately and the tool can never act on stale state.
 and their ports — so the tool can answer questions like *"what port was my API
 assigned?"* even when Docker is unreachable, and can detect when the config has
 changed since the last `up`. It is rewritten after every `up` and cleared on
-`down`. The `Resources` portion of observed state now flows through
-`ILocalStackInspector` (`LocalStackClient.ListResourcesAsync`), which is wired
-into `Observer` but currently returns `[]` — querying LocalStack for live
-resource state is the one piece left to implement.
+`down`. The `Resources` portion of observed state flows through
+`ILocalStackInspector` (`LocalStack/Inspection/LocalStackInspector.cs`), which
+queries LocalStack for the live S3 buckets, SQS queues, and SNS topics. Because
+LocalStack is shared and its resources carry no project label, the inspector
+reports every resource in the instance rather than scoping to one project.
 
 ---
 
 ## 10. Shared LocalStack
 
 There is **one LocalStack per machine**, shared by all projects, managed by
-`LocalStackManager` (`Infrastructure/LocalStackManager.cs`):
+`LocalStackManager` (`LocalStack/LocalStackManager.cs`):
 
 - Container `localdev-localstack` on the `localdev-shared` network, reachable by
   containers at `http://localstack:4566` and by the host at
-  `http://localhost:4566`.
+  `http://localhost:4566`. Those coordinates live in `LocalStackDefaults` (Core)
+  so Infrastructure's services can attach to the shared network without a
+  dependency on the LocalStack assembly.
 - **Refcounting is derived from Docker, not a counter.** `StartAsync` is
   idempotent. `StopAsync` lists managed containers and only stops LocalStack
   when **no other project** still has running containers — making it safe across
   independent CLI invocations with no shared in-memory state.
 - Readiness is gated on polling `/_localstack/health` (up to 60s).
 
-The `LocalStackManager` only manages the LocalStack **container** — it uses
-`IDockerClient` plus an `HttpClient` and has no AWS SDK dependency, which is why
-it lives in Infrastructure rather than the LocalStack assembly.
+`LocalStackManager` only manages the LocalStack **container** (it uses
+`IDockerClient` plus an `HttpClient`, no AWS SDK), but it lives in the LocalStack
+assembly because LocalStack is a fixed part of the application: its lifecycle and
+its resource APIs are two halves of the same backend and belong together.
 
-Provisioning *inside* LocalStack goes through `LocalStackClient`
-(`LocalStack/LocalStackClient.cs`), the single home of all AWS SDK usage. Its
-clients are pre-configured by `AwsClients.ForLocalStack`
+Provisioning *inside* LocalStack is split into one module per capability seam —
+`S3Gateway`, `SqsGateway`, `SnsGateway`, `LambdaGateway` (each under
+`LocalStack/<service>/`), plus `LocalStackInspector` — bundled by
+`LocalStackProvider`, the single composition entry point. All AWS SDK usage lives
+here. The clients are pre-configured by `AwsClients.ForLocalStack`
 (`LocalStack/AwsClients.cs`, `internal`) with path-style addressing, HTTP, and
 dummy credentials. Lambdas are registered as `PackageType.Image`, so LocalStack
 runs the built image on invocation; S3/SQS/SNS event sources are wired through
-the gateway. Infrastructure's `*Resource` and `LambdaService` types are thin
-shells that delegate to `ILocalStackGateway` and contribute env vars.
+`LambdaGateway`. Infrastructure's `*Resource` and `LambdaService` types are thin
+shells that delegate to their respective capability seam and contribute env vars.
+
+**Swapping providers** (Azure, a real AWS account, a custom S3) means writing a
+sibling bundle that returns different implementations of the same capability
+interfaces — no consumer changes, and you implement only the seams you need.
 
 ---
 
@@ -397,8 +412,6 @@ all real work lives in the libraries. Output is rendered with Spectre.Console.
 | `up` | Bring the project up (idempotent). |
 | `down` | Tear the project down. |
 | `ps` / `ps --all` / `ps -o json` | Status for this project / all projects / machine-readable. |
-| `logs [component] [-f] [--tail N] [--since]` | Multiplexed or single-component logs (via `ILogProvider`). |
-| `exec <component> <cmd>` | Interactive `docker exec` into a component. |
 | `rebuild <component>` | Force image rebuild + recreate (uses `EcsService.StartAsync(forceRebuild)`). |
 | `recreate` | `down` then `up` — full reset. |
 | `doctor` | Environment health check: Docker reachability/version, config validity, `.dockerignore`, platform, LocalStack image. |
@@ -419,8 +432,8 @@ localized:
 
 1. Add the config record + YAML binding to `Core/Config/Config.cs` (and any
    validation to `ConfigValidator`).
-2. Implement `IService` or `IResource` (plus `IEnvContributor` / `ILogProvider`
-   / `IHostEnvContributor` if relevant) in `Infrastructure/Services` or
+2. Implement `IService` or `IResource` (plus `IEnvContributor` /
+   `IHostEnvContributor` if relevant) in `Infrastructure/Services` or
    `Infrastructure/Resources`. Keep it `internal sealed` unless the CLI needs a
    concrete method.
 3. Register it in `Infrastructure/Translator.cs`.
@@ -433,10 +446,13 @@ they operate entirely through the Core interfaces.
 **To add a new Docker capability**, extend `IDockerClient` (Core) and implement
 it in `DockerClient` (Docker). Callers stay testable against the interface.
 
-**To add a new LocalStack/AWS capability**, extend `ILocalStackGateway` (or
-`ILocalStackInspector`) in Core and implement it in `LocalStackClient`
-(LocalStack). Infrastructure keeps its AWS-SDK-free shells and stays testable
-against the interface — the AWS SDK never leaks past the LocalStack assembly.
+**To add a new LocalStack/AWS capability**, add or extend the relevant capability
+seam (`IBucketGateway`, `IQueueGateway`, `ITopicGateway`, `IFunctionGateway`, or
+`ILocalStackInspector`) in Core and implement it in that service's module under
+`LocalStack/<service>/`, then expose it from `LocalStackProvider`. Infrastructure
+keeps its AWS-SDK-free shells and stays testable against the interface — the AWS
+SDK never leaks past the LocalStack assembly. A brand-new service kind gets its
+own seam + module rather than swelling an existing one.
 
 ---
 
@@ -455,10 +471,10 @@ Each production assembly has a sibling test project (`*.Tests`, xUnit + Moq):
   translation.
 - **LocalStack.Tests** — `AwsClients` client construction.
 
-Services and resources take `IDockerClient` / `ILocalStackGateway` interfaces by
-constructor injection, so they unit-test against mocks with no daemon or
-network. The Core layer's purity is what keeps the bulk of the logic covered by
-sub-second tests.
+Services and resources take `IDockerClient` and the per-capability gateway
+interfaces by constructor injection, so they unit-test against mocks with no
+daemon or network. The Core layer's purity is what keeps the bulk of the logic
+covered by sub-second tests.
 
 ---
 

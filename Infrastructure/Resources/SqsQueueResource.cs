@@ -6,9 +6,9 @@ namespace Localdev.Resources;
 internal sealed class SqsQueueResource : IResource, IEnvContributor
 {
     private readonly SQSQueue _cfg;
-    private readonly ILocalStackGateway _localStack;
+    private readonly IQueueGateway _localStack;
 
-    public SqsQueueResource(SQSQueue cfg, ILocalStackGateway localStack)
+    public SqsQueueResource(SQSQueue cfg, IQueueGateway localStack)
     {
         _cfg = cfg;
         _localStack = localStack;

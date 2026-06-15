@@ -13,13 +13,13 @@ internal sealed class LambdaService : IService, IEnvContributor
     private readonly LambdaFunction _cfg;
     private readonly string _project;
     private readonly IDockerClient _docker;
-    private readonly ILocalStackGateway _localStack;
+    private readonly IFunctionGateway _localStack;
     private readonly ILogger? _logger;
     private string? _functionArn;
 
     public LambdaService(
         LambdaFunction cfg, string project, IDockerClient docker,
-        ILocalStackGateway localStack, ILogger? logger = null)
+        IFunctionGateway localStack, ILogger? logger = null)
     {
         _cfg = cfg;
         _project = project;
@@ -38,7 +38,6 @@ internal sealed class LambdaService : IService, IEnvContributor
         var contextDir = Path.GetDirectoryName(
             Path.GetFullPath(dockerfilePath)) ?? ".";
 
-        // 1. Build the Lambda Docker image.
         if (!await _docker.ImageExistsAsync(imageTag, ct))
         {
             _logger?.LogInformation(
@@ -48,7 +47,6 @@ internal sealed class LambdaService : IService, IEnvContributor
                 contextDir, Path.GetFileName(dockerfilePath), imageTag, ct);
         }
 
-        // 2. Register the function with LocalStack (idempotent).
         _functionArn = await _localStack.RegisterFunctionAsync(
             new LambdaSpec
             {
@@ -59,7 +57,6 @@ internal sealed class LambdaService : IService, IEnvContributor
                 Environment = _cfg.Environment
             }, ct);
 
-        // 3. Wire up event triggers.
         await ConfigureEventTriggersAsync(ct);
     }
 
@@ -119,9 +116,6 @@ internal sealed class LambdaService : IService, IEnvContributor
                             _cfg.Name, _functionArn, ev.Topic, ct);
                         break;
                     case "api":
-                        // API Gateway integration — not in MVP scope.
-                        // The Lambda container's RIE exposes a local HTTP
-                        // endpoint for direct invocation during development.
                         _logger?.LogInformation(
                             "Lambda {Name}: API event '{Event}' — " +
                             "invoke directly via HTTP POST to the Lambda RIE",

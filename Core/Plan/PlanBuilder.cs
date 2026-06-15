@@ -1,7 +1,10 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Localdev.Plan;
 
 /// <summary>Builds an execution Plan from Services and Resources using
 /// Kahn's algorithm for topological sort. Pure logic — no side effects.</summary>
+[SuppressMessage("ReSharper", "LoopCanBeConvertedToQuery")]
 public static class PlanBuilder
 {
     /// <summary>Builds an up plan. Components with no dependencies go in
@@ -12,16 +15,12 @@ public static class PlanBuilder
     {
         var nodes = BuildNodes(services, resources);
         var layers = Sort(nodes);
-        return layers.Count == 0
-            ? new Plan([])
-            : new Plan(layers.Select(l => new PlanLayer(l)).ToList());
+        return new Plan(layers);
     }
 
     /// <summary>Builds a down plan by reversing the up dependency order so
-    /// dependents stop before their dependencies. Only services are torn down
-    /// here — resources live in LocalStack, which is stopped separately — so
-    /// each <see cref="StartServiceStep"/> becomes a <see cref="StopServiceStep"/>
-    /// and resource steps are dropped.</summary>
+    /// dependents stop before their dependencies. Service steps become stop
+    /// steps; resource creation steps become deletion steps.</summary>
     public static Plan BuildDown(
         IReadOnlyList<IService> services, IReadOnlyList<IResource> resources)
     {
@@ -29,10 +28,16 @@ public static class PlanBuilder
         var reversed = up.Layers
             .Reverse()
             .Select(layer => new PlanLayer(layer.Steps
-                .OfType<StartServiceStep>()
-                .Select(PlanStep (s) => new StopServiceStep(s.Name))
+                .Select<PlanStep, PlanStep>(step => step switch
+                {
+                    StartServiceStep s => new StopServiceStep(s.Name),
+                    CreateBucketStep b => new DeleteResourceStep(b.Name, "s3"),
+                    CreateQueueStep q => new DeleteResourceStep(q.Name, "sqs"),
+                    CreateTopicStep t => new DeleteResourceStep(t.Name, "sns"),
+                    _ => throw new InvalidOperationException(
+                        $"Unexpected step type in plan: {step.GetType().Name}")
+                })
                 .ToList()))
-            .Where(layer => layer.Steps.Count > 0)
             .ToList();
         return new Plan(reversed);
     }
@@ -61,7 +66,7 @@ public static class PlanBuilder
         _ => throw new InvalidOperationException($"Unknown resource type: {res.Type}")
     };
 
-    private static List<List<PlanStep>> Sort(List<Node> nodes)
+    private static List<PlanLayer> Sort(List<Node> nodes)
     {
         var graph = new Dictionary<string, Node>();
         foreach (var n in nodes)
@@ -93,7 +98,7 @@ public static class PlanBuilder
         foreach (var (name, degree) in inDegree)
             if (degree == 0) queue.Enqueue(name);
 
-        var layers = new List<List<PlanStep>>();
+        var layers = new List<PlanLayer>();
         var processed = 0;
 
         while (queue.Count > 0)
@@ -116,17 +121,15 @@ public static class PlanBuilder
                         queue.Enqueue(dep);
                 }
             }
-            layers.Add(layer);
+            layers.Add(new PlanLayer(layer));
         }
 
-        if (processed != graph.Count)
+        if (processed == graph.Count) return layers;
         {
             var remaining = graph.Keys
                 .Where(n => inDegree.GetValueOrDefault(n) > 0).ToList();
             throw new InvalidOperationException(
                 $"Cycle detected among components: {string.Join(", ", remaining)}");
         }
-
-        return layers;
     }
 }

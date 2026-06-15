@@ -1,7 +1,7 @@
 namespace Localdev.LocalStack;
 
 /// <summary>The minimal description a caller hands to
-/// <see cref="ILocalStackGateway.RegisterFunctionAsync"/> to deploy a
+/// <see cref="IFunctionGateway.RegisterFunctionAsync"/> to deploy a
 /// container-based Lambda. Deliberately free of AWS SDK types so the
 /// Infrastructure layer never references the SDK — the gateway translates
 /// this into a <c>CreateFunctionRequest</c> internally.</summary>

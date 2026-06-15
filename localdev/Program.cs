@@ -6,8 +6,6 @@ using Localdev.Observe;
 using Localdev.Services;
 using Spectre.Console;
 
-// ── Help / no args ─────────────────────────────────────────────
-
 if (args.Length == 0)
 {
     PrintUsage();
@@ -16,17 +14,13 @@ if (args.Length == 0)
 
 var command = args[0].ToLowerInvariant();
 
-// ── Ctrl+C handler ──────────────────────────────────────────────
-
 var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
 {
-    e.Cancel = true; // don't terminate immediately
+    e.Cancel = true;
     AnsiConsole.MarkupLine("\n[yellow]Interrupted. Cleaning up...[/]");
     cts.Cancel();
 };
-
-// ── Route ──────────────────────────────────────────────────────
 
 try
 {
@@ -35,8 +29,6 @@ try
         case "up":          await UpAsync(args, cts.Token); break;
         case "down":        await DownAsync(args, cts.Token); break;
         case "ps":          await PsAsync(args, cts.Token); break;
-        case "logs":        await LogsAsync(args, cts.Token); break;
-        case "exec":        await ExecAsync(args, cts.Token); break;
         case "rebuild":     await RebuildAsync(args, cts.Token); break;
         case "recreate":    await RecreateAsync(args, cts.Token); break;
         case "doctor":      await DoctorAsync(args, cts.Token); break;
@@ -77,8 +69,6 @@ catch (Exception ex)
     AnsiConsole.MarkupLine("[red]This is a bug. Please report it with the stack trace below.[/]");
     AnsiConsole.WriteException(ex, ExceptionFormats.ShortenEverything);
 }
-
-// ── Commands ───────────────────────────────────────────────────
 
 async Task UpAsync(string[] args, CancellationToken ct)
 {
@@ -136,8 +126,7 @@ async Task PsAsync(string[] args, CancellationToken ct)
 
     if (showAll)
     {
-        // Show all projects on this machine
-        var observer = new Observer(docker, new LocalStackClient());
+        var observer = new Observer(docker, new LocalStackProvider().Inspector);
         var allContainers = await docker.ListContainersAsync(
             new Dictionary<string, string> { [Labels.ManagedBy] = Labels.ManagedByValue });
 
@@ -160,7 +149,7 @@ async Task PsAsync(string[] args, CancellationToken ct)
         {
             var configPath = ConfigDiscover.Discover(".");
             var config = ConfigParser.Load(configPath);
-            var observer = new Observer(docker, new LocalStackClient());
+            var observer = new Observer(docker, new LocalStackProvider().Inspector);
             var state = await observer.ObserveAsync(config.Project);
 
             if (jsonOutput)
@@ -181,107 +170,6 @@ async Task PsAsync(string[] args, CancellationToken ct)
     }
 }
 
-async Task LogsAsync(string[] args, CancellationToken ct)
-{
-    var docker = DockerClient.FromEnvironment();
-    await docker.PingAsync();
-
-    var configPath = ConfigDiscover.Discover(".");
-    var config = ConfigParser.Load(configPath);
-    var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
-
-    var orchestrator = new Orchestrator(docker);
-    var services = Translator.Services(config, projectRoot, docker, new LocalStackClient());
-
-    var component = args.Length > 1 && !args[1].StartsWith('-') ? args[1] : null;
-    var follow = args.Contains("-f") || args.Contains("--follow");
-    var tail = args.Contains("--tail") && int.TryParse(
-        args.SkipWhile(a => a != "--tail").Skip(1).FirstOrDefault(), out var n) ? n : (int?)null;
-    var since = args.Contains("--since")
-        ? args.SkipWhile(a => a != "--since").Skip(1).FirstOrDefault()
-        : null;
-
-    if (component is not null)
-    {
-        var svc = services.FirstOrDefault(s => s.Name == component);
-        if (svc is null)
-        {
-            AnsiConsole.MarkupLine($"[red]Unknown component: {component}[/]");
-            return;
-        }
-
-        if (svc is ILogProvider logProvider)
-        {
-            await foreach (var line in logProvider.StreamLogsAsync(follow))
-            {
-                AnsiConsole.MarkupLine($"[dim]{component}[/] {Markup.Escape(line)}");
-            }
-        }
-        else
-        {
-            AnsiConsole.MarkupLine($"[yellow]{component} does not provide logs.[/]");
-        }
-    }
-    else
-    {
-        // Stream all logs multiplexed
-        var logProviders = services.OfType<ILogProvider>().ToList();
-        if (logProviders.Count == 0)
-        {
-            AnsiConsole.MarkupLine("[grey]No log-producing services.[/]");
-            return;
-        }
-
-        var logCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-        var tasks = logProviders.Select(async lp =>
-        {
-            var name = (lp as IService)?.Name ?? "unknown";
-            await foreach (var line in lp.StreamLogsAsync(follow, logCts.Token))
-            {
-                AnsiConsole.MarkupLine($"[bold]{name}[/] {Markup.Escape(line)}");
-            }
-        });
-
-        await Task.WhenAll(tasks);
-    }
-}
-
-async Task ExecAsync(string[] args, CancellationToken ct)
-{
-    if (args.Length < 3)
-    {
-        AnsiConsole.MarkupLine("[red]Usage: localdev exec <component> <command>[/]");
-        return;
-    }
-
-    var component = args[1];
-    var cmdParts = args.Skip(2).ToArray();
-
-    var docker = DockerClient.FromEnvironment();
-    await docker.PingAsync();
-
-    // Look up the project to construct the full container name
-    var configPath = ConfigDiscover.Discover(".");
-    var config = ConfigParser.Load(configPath);
-    var containerName = Naming.Container(config.Project, component);
-
-    var containers = await docker.ListContainersAsync(ct: ct);
-    var running = containers.FirstOrDefault(c => c.Name == containerName && c.State == "running");
-    if (running is null)
-    {
-        AnsiConsole.MarkupLine(
-            $"[yellow]Container '{containerName}' is not running.[/] " +
-            $"Run [bold]localdev up[/] first.");
-        return;
-    }
-
-    var exitCode = await docker.ExecInteractiveAsync(containerName, cmdParts);
-
-    if (exitCode != 0)
-        Environment.ExitCode = (int)exitCode;
-}
-
 async Task RebuildAsync(string[] args, CancellationToken ct)
 {
     if (args.Length < 2)
@@ -299,7 +187,7 @@ async Task RebuildAsync(string[] args, CancellationToken ct)
     var config = ConfigParser.Load(configPath);
     var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
 
-    var services = Translator.Services(config, projectRoot, docker, new LocalStackClient());
+    var services = Translator.Services(config, projectRoot, docker, new LocalStackProvider().Functions);
     var svc = services.FirstOrDefault(s => s.Name == component);
 
     if (svc is null)
@@ -350,7 +238,6 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
         .AddColumn("Check")
         .AddColumn("Status");
 
-    // Docker reachable
     try
     {
         var docker = DockerClient.FromEnvironment();
@@ -369,7 +256,6 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
         table.AddRow("Docker daemon", $"[red]FAIL[/] — {Markup.Escape(ex.Message)}");
     }
 
-    // Config present and valid
     try
     {
         var configPath = ConfigDiscover.Discover(".");
@@ -380,7 +266,6 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
             table.AddRow(".localdev/config.yaml", "[green]PASS[/]");
             table.AddRow("  Project", config.Project);
 
-            // List components for visibility
             if (config.Ecs.Count > 0)
                 table.AddRow("  ECS components", string.Join(", ", config.Ecs.Select(e => e.Name)));
             if (config.Lambdas.Count > 0)
@@ -413,7 +298,6 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
             $"[red]FAIL[/] — {Markup.Escape(ex.Message)}");
     }
 
-    // Check .dockerignore
     try
     {
         var configPath = ConfigDiscover.Discover(".");
@@ -426,10 +310,8 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
     }
     catch (ConfigNotFoundException)
     {
-        // already handled
     }
 
-    // Platform detection (informational)
     if (OperatingSystem.IsLinux() && File.Exists("/proc/version"))
     {
         var version = File.ReadAllText("/proc/version");
@@ -437,8 +319,7 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
             table.AddRow("Platform", "[grey]INFO[/] — running in WSL2");
     }
 
-    // LocalStack version
-    table.AddRow("LocalStack image", $"[grey]INFO[/] — {LocalStackManager.DefaultImage}");
+    table.AddRow("LocalStack image", $"[grey]INFO[/] — {LocalStackDefaults.DefaultImage}");
 
     AnsiConsole.Write(table);
 }
@@ -450,7 +331,6 @@ async Task CleanAsync(string[] args, CancellationToken ct)
 
     AnsiConsole.MarkupLine("[yellow]Removing all localdev-managed Docker artifacts...[/]");
 
-    // 1. Stop and remove all containers
     var containers = await docker.ListContainersAsync(
         new Dictionary<string, string> { [Labels.ManagedBy] = Labels.ManagedByValue },
         ct: ct);
@@ -462,8 +342,6 @@ async Task CleanAsync(string[] args, CancellationToken ct)
         try { await docker.RemoveContainerAsync(c.Name, ct); } catch { }
     }
 
-    // 2. Remove all localdev networks.
-    // Query Docker for every network and remove any named "localdev-*".
     try
     {
         var raw = new Docker.DotNet.DockerClientConfiguration(
@@ -482,7 +360,6 @@ async Task CleanAsync(string[] args, CancellationToken ct)
     }
     catch { }
 
-    // 3. Remove all localdev volumes.
     try
     {
         var raw = new Docker.DotNet.DockerClientConfiguration(
@@ -519,7 +396,6 @@ async Task InitAsync(string[] args, CancellationToken ct)
     var projectName = AnsiConsole.Ask<string>(
         "[bold]Project name[/] (lowercase, alphanumeric, hyphens):", "my-project");
 
-    // Ensure ~/.localdev/config.yaml is valid format per architecture
     if (string.IsNullOrWhiteSpace(projectName) ||
         !System.Text.RegularExpressions.Regex.IsMatch(projectName, @"^[a-z](?:[a-z0-9-]{0,12}[a-z0-9])?$"))
     {
@@ -575,7 +451,6 @@ ecs:
 
     AnsiConsole.MarkupLine($"[green]Created .localdev/config.yaml for {projectName}[/]");
 
-    // Generate .dockerignore
     var dockerignorePath = Path.Combine(currentDir, ".dockerignore");
     if (!File.Exists(dockerignorePath))
     {
@@ -607,10 +482,6 @@ ecs:
     AnsiConsole.MarkupLine("  3. Run [bold]localdev up[/] to start your local environment");
 }
 
-// ── Helpers ────────────────────────────────────────────────────
-
-// ── Renderers ──────────────────────────────────────────────────
-
 Panel RenderProgressPanel(List<OrchestratorStep> steps, TimeSpan elapsed)
 {
     var tree = new Tree($"[bold]localdev up[/] [dim]({elapsed.TotalSeconds:F1}s)[/]");
@@ -640,8 +511,6 @@ Panel RenderProgressPanel(List<OrchestratorStep> steps, TimeSpan elapsed)
     return new Panel(tree).Header("Progress").RoundedBorder();
 }
 
-// The command catalog is the single source of truth for both the terse
-// usage summary and the man-style `help` output, so they never drift.
 CommandDoc[] CommandCatalog() =>
 [
     new("up", "",
@@ -667,21 +536,6 @@ CommandDoc[] CommandCatalog() =>
             "--all       Show status across all localdev projects",
             "-o json     Emit machine-readable JSON instead of a table",
         ]),
-    new("logs", "[component]",
-        "Show logs from one or all components",
-        "With no component, multiplexes logs from every component in the "
-        + "project. Pass a component name to follow just that one.",
-        [
-            "-f, --follow   Stream new log output as it arrives",
-            "--tail <n>     Show only the last <n> lines",
-            "--since <t>    Show logs newer than a timestamp or duration",
-        ]),
-    new("exec", "<component> <cmd>...",
-        "Run a command inside a component",
-        "Executes a command in a running component's container, attaching an "
-        + "interactive TTY when available. Useful for shells, migrations, and "
-        + "one-off scripts against the live environment.",
-        []),
     new("rebuild", "<component>",
         "Rebuild a component's image and recreate it",
         "Forces a fresh image build for the named component and replaces its "
@@ -744,7 +598,6 @@ void PrintHelp(string? topic)
 {
     var catalog = CommandCatalog();
 
-    // Overview — man-page style: NAME, USAGE, COMMANDS.
     if (string.IsNullOrEmpty(topic))
     {
         AnsiConsole.Write(new Rule("[bold]NAME[/]").LeftJustified());
@@ -776,7 +629,6 @@ void PrintHelp(string? topic)
         return;
     }
 
-    // Per-command detail.
     var key = topic.TrimStart('-').ToLowerInvariant();
     var match = catalog.FirstOrDefault(d => d.Name == key);
     if (match is null)
@@ -841,8 +693,6 @@ void PrintStatus(State state)
     AnsiConsole.Write(new Rule($"[bold]{state.Project}[/]").LeftJustified());
     AnsiConsole.Write(table);
 }
-
-// ── Help model ─────────────────────────────────────────────────
 
 /// <summary>One CLI command's documentation. Drives both the terse usage
 /// summary and the man-style `help` output from a single source.</summary>

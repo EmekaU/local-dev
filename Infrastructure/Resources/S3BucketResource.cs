@@ -6,9 +6,9 @@ namespace Localdev.Resources;
 internal sealed class S3BucketResource : IResource, IEnvContributor
 {
     private readonly S3Bucket _cfg;
-    private readonly ILocalStackGateway _localStack;
+    private readonly IBucketGateway _localStack;
 
-    public S3BucketResource(S3Bucket cfg, ILocalStackGateway localStack)
+    public S3BucketResource(S3Bucket cfg, IBucketGateway localStack)
     {
         _cfg = cfg;
         _localStack = localStack;

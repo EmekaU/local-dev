@@ -9,13 +9,16 @@ namespace Localdev.Infrastructure.Tests;
 public class TranslatorTests
 {
     private readonly Mock<IDockerClient> _docker = new();
-    private readonly ILocalStackGateway _localStack = new Mock<ILocalStackGateway>().Object;
+    private readonly IFunctionGateway _functions = new Mock<IFunctionGateway>().Object;
+    private readonly IBucketGateway _buckets = new Mock<IBucketGateway>().Object;
+    private readonly IQueueGateway _queues = new Mock<IQueueGateway>().Object;
+    private readonly ITopicGateway _topics = new Mock<ITopicGateway>().Object;
 
     [Fact]
     public void Services_EmptyConfig_ReturnsEmpty()
     {
         var cfg = new Config.Config { Project = "test" };
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         Assert.Empty(services);
     }
 
@@ -28,7 +31,7 @@ public class TranslatorTests
             Ecs = [new EcsComponent { Name = "api", Dockerfile = "./Dockerfile" }]
         };
 
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         Assert.Single(services);
         Assert.Equal("api", services[0].Name);
     }
@@ -42,7 +45,7 @@ public class TranslatorTests
             Datastores = [new Datastore { Name = "db", Type = "aurora-mysql", Version = "8.0" }]
         };
 
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         Assert.Single(services);
         Assert.Equal("db", services[0].Name);
     }
@@ -61,7 +64,7 @@ public class TranslatorTests
             }]
         };
 
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         Assert.Single(services);
         Assert.Equal("fn", services[0].Name);
     }
@@ -77,7 +80,7 @@ public class TranslatorTests
             Lambdas = [new LambdaFunction { Name = "fn", Dockerfile = "./Dockerfile", Handler = "h.h" }]
         };
 
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         Assert.Equal(3, services.Count);
     }
 
@@ -85,7 +88,7 @@ public class TranslatorTests
     public void Resources_EmptyConfig_ReturnsEmpty()
     {
         var cfg = new Config.Config { Project = "test" };
-        var resources = Translator.Resources(cfg, _localStack);
+        var resources = Translator.Resources(cfg, _buckets, _queues, _topics);
         Assert.Empty(resources);
     }
 
@@ -98,7 +101,7 @@ public class TranslatorTests
             Resources = new ConfigRes { S3 = [new S3Bucket { Name = "uploads" }] }
         };
 
-        var resources = Translator.Resources(cfg, _localStack);
+        var resources = Translator.Resources(cfg, _buckets, _queues, _topics);
         Assert.Single(resources);
         Assert.Equal("uploads", resources[0].Name);
         Assert.Equal("s3", resources[0].Type);
@@ -113,7 +116,7 @@ public class TranslatorTests
             Resources = new ConfigRes { SQS = [new SQSQueue { Name = "tasks", DLQ = true }] }
         };
 
-        var resources = Translator.Resources(cfg, _localStack);
+        var resources = Translator.Resources(cfg, _buckets, _queues, _topics);
         Assert.Single(resources);
         Assert.Equal("tasks", resources[0].Name);
         Assert.Equal("sqs", resources[0].Type);
@@ -128,7 +131,7 @@ public class TranslatorTests
             Resources = new ConfigRes { SNS = [new SNSTopic { Name = "events" }] }
         };
 
-        var resources = Translator.Resources(cfg, _localStack);
+        var resources = Translator.Resources(cfg, _buckets, _queues, _topics);
         Assert.Single(resources);
         Assert.Equal("events", resources[0].Name);
         Assert.Equal("sns", resources[0].Type);
@@ -148,7 +151,7 @@ public class TranslatorTests
             }
         };
 
-        var resources = Translator.Resources(cfg, _localStack);
+        var resources = Translator.Resources(cfg, _buckets, _queues, _topics);
         Assert.Equal(3, resources.Count);
     }
 
@@ -166,7 +169,7 @@ public class TranslatorTests
             }]
         };
 
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         var api = services[0];
         Assert.Equal(["db", "uploads"], api.DependsOn);
     }
@@ -184,8 +187,8 @@ public class TranslatorTests
             }
         };
 
-        var resources = Translator.Resources(cfg, _localStack);
-        var services = Translator.Services(cfg, ".", _docker.Object, _localStack);
+        var resources = Translator.Resources(cfg, _buckets, _queues, _topics);
+        var services = Translator.Services(cfg, ".", _docker.Object, _functions);
         var contributors = Translator.EnvContributors(services, resources);
 
         Assert.Equal(2, contributors.Count);

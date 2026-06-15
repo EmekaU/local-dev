@@ -1,12 +1,13 @@
 using Localdev.Config;
 using Localdev.Docker;
+using Localdev.LocalStack;
 using Microsoft.Extensions.Logging;
 
 namespace Localdev.Services;
 
 /// <summary>A managed database container. Maps AWS datastore type names
 /// to concrete Docker images, manages credentials, applies schemas.</summary>
-internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvContributor, ILogProvider
+internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvContributor
 {
     private readonly Datastore _cfg;
     private readonly string _projectRoot;
@@ -17,7 +18,6 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
     private readonly string _password;
     private string? _containerId;
 
-    // Hardcoded translation table per architecture doc §5.
     private static readonly Dictionary<string, string> EngineMap = new()
     {
         ["aurora-mysql"] = "mysql",
@@ -31,8 +31,6 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
         ["keyspaces"] = "cassandra"
     };
 
-    // Healthcheck commands use Docker API format — no "CMD" or "SHELL" prefix.
-    // EngineDefaults.port is the *container* port; host port is auto-assigned (0).
     private static readonly Dictionary<string, (string user, string db, int port, string[] healthCmd)> EngineDefaults = new()
     {
         ["mysql"] = ("root", "localdev", 3306, ["mysqladmin", "ping", "-h", "localhost"]),
@@ -58,7 +56,7 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
                 $"Unknown datastore type: {cfg.Type}");
 
         _engineImage = $"{engine}:{cfg.Version}";
-        _password = "localdev"; // local-only, deterministic
+        _password = "localdev";
     }
 
     public string Name => _cfg.Name;
@@ -84,14 +82,10 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
             Name = ContainerName,
             Image = _engineImage,
             Env = env,
-            // Dynamic host port (0 = auto-assign) to avoid collisions between
-            // multiple datastores or projects.
             Ports = defaults.port > 0
                 ? new Dictionary<int, int> { [defaults.port] = 0 }
                 : null,
-            Networks = [Naming.Network(_project), LocalStackManager.NetworkName],
-            // Other containers reach this datastore by its short name (e.g.
-            // "primary-db"), which is what GetEnvContribution emits as *_HOST.
+            Networks = [Naming.Network(_project), LocalStackDefaults.NetworkName],
             Aliases = [_cfg.Name],
             Healthcheck = defaults.healthCmd.Length > 0
                 ? new ContainerHealthcheck
@@ -115,11 +109,9 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
         _containerId = await _docker.CreateContainerAsync(spec, ct);
         _logger?.LogInformation("{Name} started", _cfg.Name);
 
-        // Apply schema if configured
         if (!string.IsNullOrEmpty(_cfg.Schema))
         {
             _logger?.LogInformation("Waiting for {Name} to be ready before applying schema...", _cfg.Name);
-            await WaitForHealthy(ct);
             await ApplySchema(engine, ct);
         }
     }
@@ -148,16 +140,12 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
         catch (Exception ex) { return ex; }
     }
 
-    // In-container view: other containers reach this datastore by its network
-    // alias (_cfg.Name) on the engine's standard container port.
     public IReadOnlyDictionary<string, string> GetEnvContribution()
     {
         var defaults = EngineDefaults.GetValueOrDefault(_engineImage.Split(':')[0]);
         return ComposeEnv(_cfg.Name, defaults.port);
     }
 
-    // Host view: a process on the host reaches the datastore at localhost on the
-    // dynamically-published host port (only known after the container starts).
     public IReadOnlyDictionary<string, string> GetHostEnvContribution(int hostPort)
         => ComposeEnv("localhost", hostPort);
 
@@ -174,7 +162,6 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
             [$"{_cfg.Name.ToUpperInvariant()}_USER"] = defaults.user,
             [$"{_cfg.Name.ToUpperInvariant()}_PASSWORD"] = _password,
             [$"{_cfg.Name.ToUpperInvariant()}_DATABASE"] = db,
-            // Connection string convenience
             [$"{_cfg.Name.ToUpperInvariant()}_CONNECTION_STRING"] = engine switch
             {
                 "mysql" or "mariadb" =>
@@ -186,13 +173,6 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
                 _ => $"{engine}://{defaults.user}:{_password}@{host}:{port}"
             }
         };
-    }
-
-    public async IAsyncEnumerable<string> StreamLogsAsync(
-        bool follow, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
-    {
-        await foreach (var line in _docker.StreamLogsAsync(ContainerName, follow, ct))
-            yield return line;
     }
 
     private async Task WaitForHealthy(CancellationToken ct)
@@ -219,7 +199,6 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
         _logger?.LogInformation("Applying schema {Path} to {Name}...",
             _cfg.Schema, _cfg.Name);
 
-        // Build the shell command depending on engine
         var cmd = engine switch
         {
             "mysql" or "mariadb" => new[]
@@ -243,11 +222,9 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
             return;
         }
 
-        // 1. docker cp schema.sql → /tmp/schema.sql inside container
         await _docker.CopyFileToContainerAsync(
             ContainerName, schemaPath, "/tmp", ct);
 
-        // 2. docker exec ...
         var exitCode = await _docker.ExecAsync(ContainerName, cmd, ct);
 
         if (exitCode == 0)

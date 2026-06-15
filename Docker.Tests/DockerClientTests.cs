@@ -6,7 +6,6 @@ namespace Localdev.Docker.Tests;
 
 public class DockerClientTests
 {
-    // ── ParseDuration ──────────────────────────────────────────
 
     [Theory]
     [InlineData("30s", 30)]
@@ -35,8 +34,6 @@ public class DockerClientTests
     {
         Assert.Null(DockerClient.ParseDuration("not-a-duration"));
     }
-
-    // ── ToCreateParameters ─────────────────────────────────────
 
     [Fact]
     public void ToCreateParameters_MinimalSpec_SetsNameAndImage()
@@ -99,7 +96,7 @@ public class DockerClientTests
         Assert.Contains("5432/tcp", p.ExposedPorts.Keys);
 
         Assert.NotNull(p.HostConfig?.PortBindings);
-        Assert.Equal("", p.HostConfig.PortBindings["8080/tcp"][0].HostPort); // auto
+        Assert.Equal("", p.HostConfig.PortBindings["8080/tcp"][0].HostPort);
         Assert.Equal("5432", p.HostConfig.PortBindings["5432/tcp"][0].HostPort);
     }
 
@@ -205,7 +202,6 @@ public class DockerClientTests
 
         var p = DockerClient.ToCreateParameters(spec);
 
-        // Primary network is NetworkMode; its aliases ride on NetworkingConfig.
         Assert.Equal("localdev-proj", p.HostConfig.NetworkMode);
         Assert.NotNull(p.NetworkingConfig);
         var endpoint = Assert.Contains("localdev-proj", p.NetworkingConfig.EndpointsConfig);
@@ -226,8 +222,6 @@ public class DockerClientTests
 
         Assert.Null(p.NetworkingConfig);
     }
-
-    // ── ToContainerInfo ────────────────────────────────────────
 
     [Fact]
     public void ToContainerInfo_MapsFields()

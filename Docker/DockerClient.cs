@@ -1,26 +1,25 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using Docker.DotNet;
 using Docker.DotNet.Models;
 
 namespace Localdev.Docker;
 
+/// <summary>The concrete <see cref="IDockerClient"/>, wrapping Docker.DotNet. Every
+/// API call is bounded by a timeout so the tool never hangs on a stuck daemon.</summary>
+[SuppressMessage("ReSharper", "ArrangeObjectCreationWhenTypeNotEvident")]
 public sealed class DockerClient : IDockerClient, IDisposable
 {
     private readonly DockerClientConfiguration _config;
     private global::Docker.DotNet.DockerClient? _raw;
     private readonly TimeSpan _defaultTimeout;
 
-    /// <param name="defaultTimeout">Every Docker API call is wrapped with
-    /// a CancellationTokenSource linked to this timeout. Prevents the tool
-    /// from hanging indefinitely on a stuck daemon.</param>
     public DockerClient(DockerClientConfiguration config, TimeSpan? defaultTimeout = null)
     {
         _config = config;
         _defaultTimeout = defaultTimeout ?? TimeSpan.FromSeconds(30);
     }
 
-    /// <summary>Creates a CancellationTokenSource that cancels both on
-    /// the given timeout and on the caller's token.</summary>
     private CancellationTokenSource WithTimeout(TimeSpan? timeout, CancellationToken ct)
     {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -28,8 +27,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
         return cts;
     }
 
-    /// <summary>Wraps a Docker API call with a friendly error message
-    /// when the daemon returns an error status.</summary>
     private static Exception WrapDockerError(Exception ex, string operation, string target)
     {
         if (ex is DockerApiException apiEx)
@@ -38,7 +35,7 @@ public sealed class DockerClient : IDockerClient, IDisposable
             {
                 System.Net.HttpStatusCode.Conflict =>
                     $"A container or resource named '{target}' already exists. " +
-                    "Run `localdev down` to clean up, or `docker rm -f {target}`.",
+                    $"Run `localdev down` to clean up, or `docker rm -f {target}`.",
                 System.Net.HttpStatusCode.NotFound =>
                     $"'{target}' was not found. It may have already been removed.",
                 System.Net.HttpStatusCode.InternalServerError =>
@@ -54,9 +51,8 @@ public sealed class DockerClient : IDockerClient, IDisposable
         return ex;
     }
 
-    /// <summary>Resolves the Docker host URI from environment and socket
-    /// discovery. Exposed so callers that need raw Docker.DotNet access
-    /// (e.g., clean for network/volume listing) can configure themselves.</summary>
+    /// <summary>Resolves the Docker host URI from <c>DOCKER_HOST</c> or, failing
+    /// that, from the well-known socket paths of common Docker runtimes.</summary>
     public static string ResolveDockerHost()
     {
         var dockerHost = Environment.GetEnvironmentVariable("DOCKER_HOST");
@@ -96,6 +92,7 @@ public sealed class DockerClient : IDockerClient, IDisposable
             : "unix:///var/run/docker.sock";
     }
 
+    /// <summary>Creates a client pointed at the resolved Docker host.</summary>
     public static DockerClient FromEnvironment()
     {
         var endpoint = new Uri(ResolveDockerHost());
@@ -104,8 +101,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
 
     private DockerClient(DockerClientConfiguration config) : this(config, null) { }
     private global::Docker.DotNet.DockerClient Raw => _raw ??= _config.CreateClient();
-
-    // ── Lifecycle ──────────────────────────────────────────────
 
     public async Task PingAsync(CancellationToken ct = default)
     {
@@ -186,8 +181,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
         catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
     }
 
-    // ── Observation ───────────────────────────────────────────
-
     public async Task<List<ContainerInfo>> ListContainersAsync(
         Dictionary<string, string>? labelFilters = null,
         string? nameFilter = null,
@@ -214,13 +207,12 @@ public sealed class DockerClient : IDockerClient, IDisposable
         return containers.Select(ToContainerInfo).ToList();
     }
 
-    // ── Images ─────────────────────────────────────────────────
-
     public async Task PullImageAsync(string image, CancellationToken ct = default)
     {
-        var parts = image.Split(':');
-        var repo = parts[0];
-        var tag = parts.Length > 1 ? parts[1] : "latest";
+        var lastColon = image.LastIndexOf(':');
+        var lastSlash = image.LastIndexOf('/');
+        var repo = lastColon > lastSlash ? image[..lastColon] : image;
+        var tag = lastColon > lastSlash ? image[(lastColon + 1)..] : "latest";
 
         using var cts = WithTimeout(TimeSpan.FromSeconds(120), ct);
         await Raw.Images.CreateImageAsync(
@@ -231,8 +223,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
     public async Task BuildImageAsync(
         string contextDir, string dockerfile, string tag, CancellationToken ct = default)
     {
-        // Docker.DotNet's BuildImageFromDockerfileAsync uses a stream of the tar context.
-        // Create a tar archive of the context directory on disk and stream it in.
         var tempFile = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
         try
         {
@@ -265,7 +255,7 @@ public sealed class DockerClient : IDockerClient, IDisposable
         }
         finally
         {
-            try { File.Delete(tempFile); } catch { /* best effort */ }
+            try { File.Delete(tempFile); } catch { }
         }
     }
 
@@ -281,8 +271,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
             return false;
         }
     }
-
-    // ── Networks ───────────────────────────────────────────────
 
     public async Task EnsureNetworkAsync(
         string name, Dictionary<string, string>? labels, CancellationToken ct = default)
@@ -302,157 +290,8 @@ public sealed class DockerClient : IDockerClient, IDisposable
     public async Task RemoveNetworkAsync(string name, CancellationToken ct = default)
     {
         try { await Raw.Networks.DeleteNetworkAsync(name, ct); }
-        catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { /* idempotent */ }
+        catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
     }
-
-    public async Task AttachContainerToNetworkAsync(
-        string container, string network, CancellationToken ct = default)
-    {
-        await Raw.Networks.ConnectNetworkAsync(network,
-            new NetworkConnectParameters { Container = container }, ct);
-    }
-
-    // ── Volumes ────────────────────────────────────────────────
-
-    public async Task EnsureVolumeAsync(
-        string name, Dictionary<string, string>? labels, CancellationToken ct = default)
-    {
-        try { await Raw.Volumes.InspectAsync(name, ct); }
-        catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-        {
-            await Raw.Volumes.CreateAsync(new VolumesCreateParameters
-            {
-                Name = name,
-                Labels = labels
-            }, ct);
-        }
-    }
-
-    public async Task RemoveVolumeAsync(string name, CancellationToken ct = default)
-    {
-        try { await Raw.Volumes.RemoveAsync(name, force: true, ct); }
-        catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-        { /* idempotent */ }
-    }
-
-    // ── Logs ───────────────────────────────────────────────────
-
-    public async IAsyncEnumerable<string> StreamLogsAsync(
-        string name, bool follow, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
-    {
-        using var multiplexed = await Raw.Containers.GetContainerLogsAsync(name,
-            false, new ContainerLogsParameters
-            {
-                ShowStdout = true,
-                ShowStderr = true,
-                Follow = follow,
-                Tail = follow ? "all" : "100"
-            }, ct);
-
-        // Use a Channel as the producer/consumer bridge.
-        // CopyOutputToAsync (producer) writes demuxed data to separate
-        // memory streams. A reader task splits those into lines and
-        // posts them to the channel. The enumerator (consumer) yields them.
-        var channel = System.Threading.Channels.Channel.CreateUnbounded<string>(
-            new System.Threading.Channels.UnboundedChannelOptions
-            {
-                SingleWriter = false,
-                SingleReader = true
-            });
-
-        using var stdoutMs = new MemoryStream();
-        using var stderrMs = new MemoryStream();
-
-        var copyTask = multiplexed.CopyOutputToAsync(null, stdoutMs, stderrMs, ct);
-
-        // Reader task: polls the memory streams and extracts lines.
-        // Uses raw byte reading to avoid StreamReader buffering issues.
-        var readerTask = Task.Run(async () =>
-        {
-            try
-            {
-                var stdoutBuf = new byte[4096];
-                var stdoutPos = 0L;
-                var stderrBuf = new byte[4096];
-                var stderrPos = 0L;
-                var lineBuf = new System.Text.StringBuilder();
-                var hasPrefix = false;
-
-                while (!copyTask.IsCompleted || stdoutMs.Length > stdoutPos || stderrMs.Length > stderrPos)
-                {
-                    ct.ThrowIfCancellationRequested();
-
-                    // Read available stdout bytes
-                    if (stdoutMs.Length > stdoutPos)
-                    {
-                        stdoutMs.Position = stdoutPos;
-                        var toRead = (int)Math.Min(stdoutBuf.Length, stdoutMs.Length - stdoutPos);
-                        var read = await stdoutMs.ReadAsync(stdoutBuf, 0, toRead, ct);
-                        stdoutPos += read;
-
-                        foreach (var ch in System.Text.Encoding.UTF8.GetString(stdoutBuf, 0, read))
-                        {
-                            if (ch == '\n')
-                            {
-                                await channel.Writer.WriteAsync(
-                                    (hasPrefix ? "[stdout] " : "") + lineBuf.ToString(), ct);
-                                lineBuf.Clear();
-                                hasPrefix = false;
-                            }
-                            else if (ch != '\r')
-                            {
-                                lineBuf.Append(ch);
-                            }
-                        }
-                    }
-
-                    // Read available stderr bytes
-                    if (stderrMs.Length > stderrPos)
-                    {
-                        stderrMs.Position = stderrPos;
-                        var toRead = (int)Math.Min(stderrBuf.Length, stderrMs.Length - stderrPos);
-                        var read = await stderrMs.ReadAsync(stderrBuf, 0, toRead, ct);
-                        stderrPos += read;
-
-                        foreach (var ch in System.Text.Encoding.UTF8.GetString(stderrBuf, 0, read))
-                        {
-                            if (ch == '\n')
-                            {
-                                await channel.Writer.WriteAsync(
-                                    "[stderr] " + lineBuf.ToString(), ct);
-                                lineBuf.Clear();
-                            }
-                            else if (ch != '\r')
-                            {
-                                lineBuf.Append(ch);
-                            }
-                        }
-                    }
-
-                    if (stdoutMs.Length <= stdoutPos && stderrMs.Length <= stderrPos && !copyTask.IsCompleted)
-                        await Task.Delay(200, ct);
-                }
-
-                // Flush any remaining partial line
-                if (lineBuf.Length > 0)
-                    await channel.Writer.WriteAsync(lineBuf.ToString(), ct);
-            }
-            catch (OperationCanceledException) { }
-            finally
-            {
-                channel.Writer.TryComplete();
-            }
-        }, ct);
-
-        // Consumer: yield lines from the channel as they arrive
-        await foreach (var line in channel.Reader.ReadAllAsync(ct))
-            yield return line;
-
-        await readerTask;
-        await copyTask; // observe any exceptions
-    }
-
-    // ── docker cp (copy file into container) ──────────────────
 
     public async Task CopyFileToContainerAsync(
         string containerName, string localPath, string containerPath,
@@ -461,23 +300,20 @@ public sealed class DockerClient : IDockerClient, IDisposable
         var tempTar = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
         try
         {
-            // Create a tar containing just the single file.
-            // Docker extracts the tar contents into containerPath as a directory.
             var fileName = Path.GetFileName(localPath);
 
-            await using var tarStream = File.OpenWrite(tempTar);
-            await using var writer = new System.Formats.Tar.TarWriter(tarStream);
-
-            await using var fileStream = File.OpenRead(localPath);
-            var entry = new System.Formats.Tar.PaxTarEntry(
-                System.Formats.Tar.TarEntryType.RegularFile, fileName)
+            await using (var tarStream = File.OpenWrite(tempTar))
+            await using (var writer = new System.Formats.Tar.TarWriter(tarStream))
+            await using (var fileStream = File.OpenRead(localPath))
             {
-                DataStream = fileStream
-            };
-            await writer.WriteEntryAsync(entry, ct);
+                var entry = new System.Formats.Tar.PaxTarEntry(
+                    System.Formats.Tar.TarEntryType.RegularFile, fileName)
+                {
+                    DataStream = fileStream
+                };
+                await writer.WriteEntryAsync(entry, ct);
+            }
 
-            // ContainerPath is the target directory; Docker extracts
-            // the tar contents into it.
             await using var archiveStream = File.OpenRead(tempTar);
             await Raw.Containers.ExtractArchiveToContainerAsync(
                 containerName,
@@ -490,11 +326,9 @@ public sealed class DockerClient : IDockerClient, IDisposable
         }
         finally
         {
-            try { File.Delete(tempTar); } catch { /* best effort */ }
+            try { File.Delete(tempTar); } catch { }
         }
     }
-
-    // ── docker exec ────────────────────────────────────────────
 
     public async Task<long> ExecAsync(
         string containerName, string[] command, CancellationToken ct = default)
@@ -511,7 +345,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
         using var stream = await Raw.Exec.StartAndAttachContainerExecAsync(
             exec.ID, false, cts.Token);
 
-        // Drain stdout and stderr to memory, then inspect exit code.
         using var stdout = new MemoryStream();
         using var stderr = new MemoryStream();
         await stream.CopyOutputToAsync(null, stdout, stderr, cts.Token);
@@ -520,73 +353,8 @@ public sealed class DockerClient : IDockerClient, IDisposable
         return inspect.ExitCode;
     }
 
-    // ── docker exec (interactive) ──────────────────────────────
-
-    public async Task<long> ExecInteractiveAsync(
-        string containerName, string[] command, CancellationToken ct = default)
-    {
-        var exec = await Raw.Exec.ExecCreateContainerAsync(containerName,
-            new ContainerExecCreateParameters
-            {
-                Cmd = command.ToList(),
-                AttachStdin = true,
-                AttachStdout = true,
-                AttachStderr = true,
-                Tty = true
-            }, ct);
-
-        using var stream = await Raw.Exec.StartAndAttachContainerExecAsync(
-            exec.ID, true, ct);
-
-        // Three concurrent streams:
-        //   Console stdin  → container stdin
-        //   container stdout → Console.Out
-        //   container stderr → Console.Error
-        var consoleStdin = Console.OpenStandardInput();
-        var consoleStdout = Console.OpenStandardOutput();
-        var consoleStderr = Console.OpenStandardError();
-
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-        // Stdin pump: read console, write to container
-        var stdinTask = Task.Run(async () =>
-        {
-            var buf = new byte[8192];
-            try
-            {
-                while (!cts.Token.IsCancellationRequested)
-                {
-                    var read = await consoleStdin.ReadAsync(buf, cts.Token);
-                    if (read == 0) break;
-                    await stream.WriteAsync(buf, 0, read, cts.Token);
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (IOException) { }
-        }, cts.Token);
-
-        // Stdout/stderr pump: container output → console
-        // Docker.DotNet's CopyOutputToAsync demuxes stdout/stderr from
-        // the multiplexed stream and writes to the target streams.
-        var outputTask = stream.CopyOutputToAsync(
-            null,          // stdin target (not used — we're pumping manually)
-            consoleStdout, // stdout
-            consoleStderr, // stderr
-            cts.Token);
-
-        // Wait for output to finish (container exits or detaches)
-        await outputTask;
-
-        // Signal stdin pump to stop
-        cts.Cancel();
-        try { await stdinTask; } catch { }
-
-        var inspect = await Raw.Exec.InspectContainerExecAsync(exec.ID, ct);
-        return inspect.ExitCode;
-    }
-
-    // ── helpers ────────────────────────────────────────────────
-
+    /// <summary>Parses a Docker-style duration (<c>500ms</c>, <c>30s</c>, <c>5m</c>,
+    /// <c>1h</c>), returning <see langword="null"/> for empty or invalid input.</summary>
     internal static TimeSpan? ParseDuration(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -613,8 +381,9 @@ public sealed class DockerClient : IDockerClient, IDisposable
 
     public void Dispose() { _raw?.Dispose(); _raw = null; }
 
-    // ── internal helpers exposed for testing ──────────────────
-
+    /// <summary>Maps a <see cref="ContainerSpec"/> to Docker.DotNet create parameters.
+    /// Volume sources containing <c>/</c> are treated as bind mounts, others as named
+    /// volumes; aliases on the primary network are set via the networking config.</summary>
     internal static CreateContainerParameters ToCreateParameters(ContainerSpec spec)
     {
         return new CreateContainerParameters
@@ -643,8 +412,6 @@ public sealed class DockerClient : IDockerClient, IDisposable
                     }).ToList(),
                 NetworkMode = spec.Networks is { Count: > 0 } ? spec.Networks[0] : null
             },
-            // Aliases on the primary network must be set at creation time via
-            // NetworkingConfig; additional networks get them on ConnectNetworkAsync.
             NetworkingConfig = spec.Networks is { Count: > 0 } && spec.Aliases is { Count: > 0 }
                 ? new NetworkingConfig
                 {
@@ -667,6 +434,8 @@ public sealed class DockerClient : IDockerClient, IDisposable
         };
     }
 
+    /// <summary>Maps a Docker.DotNet list response to a <see cref="ContainerInfo"/>,
+    /// deriving health from the status string.</summary>
     internal static ContainerInfo ToContainerInfo(ContainerListResponse c)
     {
         return new ContainerInfo

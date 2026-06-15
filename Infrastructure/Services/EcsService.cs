@@ -1,12 +1,13 @@
 using Localdev.Config;
 using Localdev.Docker;
+using Localdev.LocalStack;
 using Microsoft.Extensions.Logging;
 
 namespace Localdev.Services;
 
 /// <summary>A long-running ECS-style container. Builds the Dockerfile,
 /// creates the container, starts it, and waits for health.</summary>
-public sealed class EcsService : IService, ILogProvider
+public sealed class EcsService : IService
 {
     private readonly EcsComponent _cfg;
     private readonly string _project;
@@ -33,8 +34,8 @@ public sealed class EcsService : IService, ILogProvider
         await StartAsync(forceRebuild: false, ct);
     }
 
-    /// <param name="forceRebuild">When true, rebuilds the Docker image even if
-    /// it already exists (used by the `rebuild` command).</param>
+    /// <summary>Builds the image (forced when <paramref name="forceRebuild"/> is
+    /// set), then creates and starts the container.</summary>
     public async Task StartAsync(bool forceRebuild, CancellationToken ct)
     {
         var tag = $"localdev-{_project}-{_cfg.Name}:latest";
@@ -62,7 +63,7 @@ public sealed class EcsService : IService, ILogProvider
                 .Where(v => v is not null)
                 .Cast<VolumeMount>()
                 .ToList(),
-            Networks = [Naming.Network(_project), LocalStackManager.NetworkName],
+            Networks = [Naming.Network(_project), LocalStackDefaults.NetworkName],
             Aliases = [_cfg.Name],
             Healthcheck = BuildHealthcheck(),
             Labels = new Dictionary<string, string>
@@ -90,8 +91,6 @@ public sealed class EcsService : IService, ILogProvider
     {
         try
         {
-            // List all containers and filter by name client-side.
-            // Docker.DotNet's name filter serialization is unreliable across versions.
             var containers = await _docker.ListContainersAsync(ct: ct);
             var container = containers.FirstOrDefault(c => c.Name == ContainerName);
             if (container is null)
@@ -111,16 +110,8 @@ public sealed class EcsService : IService, ILogProvider
         }
     }
 
-    public async IAsyncEnumerable<string> StreamLogsAsync(
-        bool follow, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
-    {
-        await foreach (var line in _docker.StreamLogsAsync(ContainerName, follow, ct))
-            yield return line;
-    }
-
     private ContainerHealthcheck? BuildHealthcheck()
     {
-        // User-specified healthcheck takes priority.
         if (!string.IsNullOrEmpty(_cfg.HealthEndpoint))
         {
             return new ContainerHealthcheck
@@ -132,9 +123,6 @@ public sealed class EcsService : IService, ILogProvider
             };
         }
 
-        // No healthcheck configured — Docker reports "running" immediately.
-        // The orchestrator's WaitForHealthy polls HealthcheckAsync which
-        // inspects Docker's container state.
         return null;
     }
 

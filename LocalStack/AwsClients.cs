@@ -8,8 +8,10 @@ namespace Localdev.LocalStack;
 
 /// <summary>Pre-configured AWS SDK clients pointing at LocalStack.
 /// All clients share the same credentials and ServiceURL.
-/// Internal to this assembly — callers go through <see cref="ILocalStackGateway"/>
-/// and <see cref="ILocalStackInspector"/>, never the SDK clients directly.</summary>
+/// Internal to this assembly — callers go through the capability seams
+/// (<see cref="IBucketGateway"/>, <see cref="IQueueGateway"/>,
+/// <see cref="ITopicGateway"/>, <see cref="IFunctionGateway"/>) and
+/// <see cref="ILocalStackInspector"/>, never the SDK clients directly.</summary>
 internal sealed record AwsClients
 {
     public required IAmazonS3 S3 { get; init; }

@@ -59,12 +59,7 @@ public class LambdaFunction
     [YamlMember(Alias = "dockerfile")]
     public string Dockerfile { get; set; } = string.Empty;
 
-    /// <summary>
-    /// Entry point string Lambda invokes.
-    /// .NET: "Assembly::Namespace.Class::Method"
-    /// Python: "module.function"
-    /// Node: "file.exportedFunction"
-    /// </summary>
+    /// <summary>Entry point Lambda invokes, in the runtime's handler format.</summary>
     [YamlMember(Alias = "handler")]
     public string Handler { get; set; } = string.Empty;
 

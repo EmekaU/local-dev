@@ -24,7 +24,6 @@ public class AwsClientsTests
     public void ForLocalStack_DefaultsToLocalhost()
     {
         var clients = AwsClients.ForLocalStack();
-        // Clients are created successfully with the default endpoint
         Assert.NotNull(clients.S3);
     }
 }

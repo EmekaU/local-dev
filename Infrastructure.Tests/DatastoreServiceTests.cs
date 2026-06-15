@@ -27,8 +27,6 @@ public class DatastoreServiceTests
         var env = svc.GetEnvContribution();
         Assert.Contains("DB_HOST", env.Keys);
 
-        // The exposed port is keyed off the *resolved engine* (EngineDefaults),
-        // so asserting it proves awsType mapped to the expected engine.
         var expectedPort = expectedEngine switch
         {
             "mysql" or "mariadb" => "3306",
@@ -41,9 +39,6 @@ public class DatastoreServiceTests
         };
         Assert.Equal(expectedPort, env["DB_PORT"]);
 
-        // Verify the env contribution is well-formed for this engine.
-        // Connection string format varies by engine — mysql/postgres use
-        // ADO.NET format, mongo uses URI format, redis/others use URL format.
         var cs = env["DB_CONNECTION_STRING"];
         Assert.NotEmpty(cs);
         Assert.Contains("localdev", cs);
@@ -113,10 +108,8 @@ public class DatastoreServiceTests
 
         var env = svc.GetHostEnvContribution(54321);
 
-        // Host view: localhost on the assigned host port, not the alias/container port.
         Assert.Equal("localhost", env["PRIMARY-DB_HOST"]);
         Assert.Equal("54321", env["PRIMARY-DB_PORT"]);
-        // Connection string is rebuilt with the host coordinates.
         var cs = env["PRIMARY-DB_CONNECTION_STRING"];
         Assert.Contains("Host=localhost", cs);
         Assert.Contains("Port=54321", cs);
@@ -152,13 +145,5 @@ public class DatastoreServiceTests
         var cfg = new Datastore { Name = "db", Type = "aurora-mysql", Version = "8.0" };
         var svc = new DatastoreService(cfg, ".", "test", _docker.Object);
         Assert.IsAssignableFrom<IEnvContributor>(svc);
-    }
-
-    [Fact]
-    public void Implements_ILogProvider()
-    {
-        var cfg = new Datastore { Name = "db", Type = "aurora-mysql", Version = "8.0" };
-        var svc = new DatastoreService(cfg, ".", "test", _docker.Object);
-        Assert.IsAssignableFrom<ILogProvider>(svc);
     }
 }
