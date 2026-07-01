@@ -293,4 +293,27 @@ public class DockerClientTests
         var info = DockerClient.ToContainerInfo(response);
         Assert.Null(info.Labels);
     }
+
+    [Theory]
+    [InlineData("node_modules", "node_modules", true)]
+    [InlineData("node_modules/pkg/index.js", "node_modules", true)]
+    [InlineData("src/node_modules/x", "node_modules", false)]
+    [InlineData("bin", "bin/", true)]
+    [InlineData("app.log", "*.log", true)]
+    [InlineData("logs/app.log", "*.log", false)]
+    [InlineData("deep/a/b.txt", "**/*.txt", true)]
+    [InlineData(".env", ".env", true)]
+    [InlineData(".env.local", ".env.*", true)]
+    [InlineData(".env", ".env.*", false)]
+    public void IsIgnored_MatchesDockerignoreSemantics(string path, string pattern, bool expected)
+    {
+        Assert.Equal(expected, DockerClient.IsIgnored(path, pattern));
+    }
+
+    [Fact]
+    public void IsIgnored_AnyOfMultiplePatternsMatches()
+    {
+        Assert.True(DockerClient.IsIgnored("obj/Debug/app.dll", "bin/", "obj/", "*.log"));
+        Assert.False(DockerClient.IsIgnored("src/Program.cs", "bin/", "obj/", "*.log"));
+    }
 }

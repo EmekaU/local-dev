@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Localdev;
 using Localdev.Config;
 using Localdev.Docker;
@@ -29,7 +30,6 @@ try
         case "up":          await UpAsync(args, cts.Token); break;
         case "down":        await DownAsync(args, cts.Token); break;
         case "ps":          await PsAsync(args, cts.Token); break;
-        case "rebuild":     await RebuildAsync(args, cts.Token); break;
         case "recreate":    await RecreateAsync(args, cts.Token); break;
         case "doctor":      await DoctorAsync(args, cts.Token); break;
         case "clean":       await CleanAsync(args, cts.Token); break;
@@ -70,13 +70,15 @@ catch (Exception ex)
     AnsiConsole.WriteException(ex, ExceptionFormats.ShortenEverything);
 }
 
+return;
+
 async Task UpAsync(string[] args, CancellationToken ct)
 {
     var docker = DockerClient.FromEnvironment();
     await docker.PingAsync(ct);
 
     var orchestrator = new Orchestrator(docker);
-    var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+    var stopwatch = Stopwatch.StartNew();
     var steps = new List<OrchestratorStep>();
     var progress = new Progress<OrchestratorStep>(step =>
     {
@@ -170,60 +172,6 @@ async Task PsAsync(string[] args, CancellationToken ct)
     }
 }
 
-async Task RebuildAsync(string[] args, CancellationToken ct)
-{
-    if (args.Length < 2)
-    {
-        AnsiConsole.MarkupLine("[red]Usage: localdev rebuild <component>[/]");
-        return;
-    }
-
-    var component = args[1];
-
-    var docker = DockerClient.FromEnvironment();
-    await docker.PingAsync();
-
-    var configPath = ConfigDiscover.Discover(".");
-    var config = ConfigParser.Load(configPath);
-    var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
-
-    var services = Translator.Services(config, projectRoot, docker, new LocalStackProvider().Functions);
-    var svc = services.FirstOrDefault(s => s.Name == component);
-
-    if (svc is null)
-    {
-        AnsiConsole.MarkupLine($"[red]Unknown component: {component}[/]");
-        return;
-    }
-
-    await AnsiConsole.Status()
-        .StartAsync($"Rebuilding {component}...", async ctx =>
-        {
-            ctx.Status = $"Stopping {component}...";
-            await svc.StopAsync();
-
-            ctx.Status = $"Rebuilding image for {component}...";
-            if (svc is EcsService ecs)
-            {
-                await ecs.StartAsync(forceRebuild: true, ct);
-            }
-            else
-            {
-                await svc.StartAsync();
-            }
-
-            ctx.Status = $"Waiting for {component} to be healthy...";
-            for (var i = 0; i < 60; i++)
-            {
-                var err = await svc.HealthcheckAsync();
-                if (err is null) break;
-                await Task.Delay(1000);
-            }
-        });
-
-    AnsiConsole.MarkupLine($"[green]{component} rebuilt.[/]");
-}
-
 async Task RecreateAsync(string[] args, CancellationToken ct)
 {
     AnsiConsole.MarkupLine("[yellow]Tearing down and recreating...[/]");
@@ -302,11 +250,11 @@ async Task DoctorAsync(string[] args, CancellationToken ct)
     {
         var configPath = ConfigDiscover.Discover(".");
         var projectDir = Path.GetDirectoryName(Path.GetDirectoryName(configPath)) ?? ".";
-        var dockerignorePath = Path.Combine(projectDir, ".dockerignore");
+        var dockerignorePath = Path.Combine(projectDir, ".localdev", ".dockerignore");
         if (File.Exists(dockerignorePath))
-            table.AddRow(".dockerignore", "[green]PASS[/]");
+            table.AddRow(".localdev/.dockerignore", "[green]PASS[/]");
         else
-            table.AddRow(".dockerignore", "[yellow]WARN[/] — missing. Run [bold]localdev init[/] to generate one.");
+            table.AddRow(".localdev/.dockerignore", "[yellow]WARN[/] — missing. Run [bold]localdev init[/] to generate one.");
     }
     catch (ConfigNotFoundException)
     {
@@ -446,12 +394,11 @@ ecs:
   #   - name: events-topic
 ";
 
-    await File.WriteAllTextAsync(Path.Combine(localdevDir, "config.yaml"),
-        configContent.ReplaceLineEndings("\n"));
+    await File.WriteAllTextAsync(Path.Combine(localdevDir, "config.yaml"), configContent.ReplaceLineEndings("\n"), ct);
 
     AnsiConsole.MarkupLine($"[green]Created .localdev/config.yaml for {projectName}[/]");
 
-    var dockerignorePath = Path.Combine(currentDir, ".dockerignore");
+    var dockerignorePath = Path.Combine(localdevDir, ".dockerignore");
     if (!File.Exists(dockerignorePath))
     {
         var dockerignore = string.Join('\n',
@@ -536,12 +483,6 @@ CommandDoc[] CommandCatalog() =>
             "--all       Show status across all localdev projects",
             "-o json     Emit machine-readable JSON instead of a table",
         ]),
-    new("rebuild", "<component>",
-        "Rebuild a component's image and recreate it",
-        "Forces a fresh image build for the named component and replaces its "
-        + "running container with one from the new image. Other components are "
-        + "left untouched.",
-        []),
     new("recreate", "",
         "Tear down and bring up — full reset",
         "Equivalent to `down` followed by `up`. Use when you want a clean slate "

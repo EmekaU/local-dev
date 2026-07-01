@@ -1,5 +1,6 @@
 using Amazon.SimpleNotificationService.Model;
 using Amazon.SQS.Model;
+using Localdev.Docker;
 using Localdev.Observe;
 
 namespace Localdev.LocalStack;
@@ -7,26 +8,27 @@ namespace Localdev.LocalStack;
 /// <summary>Read-only enumeration of the AWS primitives that exist inside the
 /// shared LocalStack instance. Implements <see cref="ILocalStackInspector"/> so
 /// the <see cref="Observer"/> can populate resource state without taking an
-/// AWS-SDK dependency.</summary>
+/// AWS-SDK dependency. Resources are scoped to a project by their name prefix.</summary>
 internal sealed class LocalStackInspector(AwsClients aws) : ILocalStackInspector
 {
     /// <inheritdoc />
-    public async Task<IReadOnlyList<ResourceState>> ListResourcesAsync(CancellationToken ct = default)
+    public async Task<IReadOnlyList<ResourceState>> ListResourcesAsync(
+        string project, CancellationToken ct = default)
     {
+        var prefix = Naming.ResourcePrefix(project);
         var resources = new List<ResourceState>();
-        resources.AddRange(await ListBucketsAsync(ct));
-        resources.AddRange(await ListQueuesAsync(ct));
-        resources.AddRange(await ListTopicsAsync(ct));
+        resources.AddRange(await ListBucketsAsync(prefix, ct));
+        resources.AddRange(await ListQueuesAsync(prefix, ct));
+        resources.AddRange(await ListTopicsAsync(prefix, ct));
         return resources;
     }
 
-    private async Task<IEnumerable<ResourceState>> ListBucketsAsync(CancellationToken ct)
+    private async Task<IEnumerable<ResourceState>> ListBucketsAsync(string prefix, CancellationToken ct)
     {
         try
         {
             var resp = await aws.S3.ListBucketsAsync(ct);
-            return (resp.Buckets ?? [])
-                .Select(b => Resource(b.BucketName, "s3"));
+            return ScopeToProject((resp.Buckets ?? []).Select(b => b.BucketName), prefix, "s3");
         }
         catch
         {
@@ -34,21 +36,20 @@ internal sealed class LocalStackInspector(AwsClients aws) : ILocalStackInspector
         }
     }
 
-    private async Task<IEnumerable<ResourceState>> ListQueuesAsync(CancellationToken ct)
+    private async Task<IEnumerable<ResourceState>> ListQueuesAsync(string prefix, CancellationToken ct)
     {
         try
         {
-            var queues = new List<ResourceState>();
+            var names = new List<string>();
             string? nextToken = null;
             do
             {
                 var resp = await aws.SQS.ListQueuesAsync(
                     new ListQueuesRequest { NextToken = nextToken }, ct);
-                queues.AddRange((resp.QueueUrls ?? [])
-                    .Select(url => Resource(NameFromUrl(url), "sqs")));
+                names.AddRange((resp.QueueUrls ?? []).Select(NameFromUrl));
                 nextToken = resp.NextToken;
             } while (nextToken is not null);
-            return queues;
+            return ScopeToProject(names, prefix, "sqs");
         }
         catch
         {
@@ -56,21 +57,20 @@ internal sealed class LocalStackInspector(AwsClients aws) : ILocalStackInspector
         }
     }
 
-    private async Task<IEnumerable<ResourceState>> ListTopicsAsync(CancellationToken ct)
+    private async Task<IEnumerable<ResourceState>> ListTopicsAsync(string prefix, CancellationToken ct)
     {
         try
         {
-            var topics = new List<ResourceState>();
+            var names = new List<string>();
             string? nextToken = null;
             do
             {
                 var resp = await aws.SNS.ListTopicsAsync(
                     new ListTopicsRequest { NextToken = nextToken }, ct);
-                topics.AddRange((resp.Topics ?? [])
-                    .Select(t => Resource(NameFromArn(t.TopicArn), "sns")));
+                names.AddRange((resp.Topics ?? []).Select(t => NameFromArn(t.TopicArn)));
                 nextToken = resp.NextToken;
             } while (nextToken is not null);
-            return topics;
+            return ScopeToProject(names, prefix, "sns");
         }
         catch
         {
@@ -78,8 +78,18 @@ internal sealed class LocalStackInspector(AwsClients aws) : ILocalStackInspector
         }
     }
 
-    private static ResourceState Resource(string name, string type) =>
-        new() { Name = name, Type = type, Exists = true };
+    /// <summary>Keeps only physical names carrying the project prefix and reports
+    /// them under their logical (unprefixed) name.</summary>
+    internal static IEnumerable<ResourceState> ScopeToProject(
+        IEnumerable<string> physicalNames, string prefix, string type) =>
+        physicalNames
+            .Where(n => n.StartsWith(prefix, StringComparison.Ordinal))
+            .Select(n => new ResourceState
+            {
+                Name = n[prefix.Length..],
+                Type = type,
+                Exists = true
+            });
 
     private static string NameFromUrl(string url) => url[(url.LastIndexOf('/') + 1)..];
 

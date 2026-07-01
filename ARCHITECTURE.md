@@ -56,7 +56,7 @@ config.yaml ──► Translate ──► [Services] + [Resources]
                               Observe (read back from Docker)
                                    │
                                    ▼
-                          .env / .env.container / state.json
+                          .env / .env.container
 ```
 
 - **Translate** turns config records into domain objects implementing
@@ -109,11 +109,10 @@ Key consequences of this layout:
   inside the Docker assembly.
 - **Core is pure.** Planning, execution, and observation have no third-party
   dependency beyond YAML parsing, so the bulk of the logic is trivially testable.
-- **`internal` types stay internal.** `DatastoreService`, `LambdaService`, and
-  the `*Resource` types are `internal sealed`; only `Infrastructure.Tests` sees
-  them (via `InternalsVisibleTo`). `EcsService` is `public` because the CLI's
-  `rebuild` command needs its `forceRebuild` overload. Cross-cutting features
-  that the CLI must drive therefore go through **Core interfaces**, never
+- **`internal` types stay internal.** `EcsService`, `DatastoreService`,
+  `LambdaService`, and the `*Resource` types are `internal sealed`; only
+  `Infrastructure.Tests` sees them (via `InternalsVisibleTo`). Cross-cutting
+  features that the CLI must drive go through **Core interfaces**, never
   concrete Infrastructure types (this is why `IHostEnvContributor` exists — §8).
 
 All projects target **net9.0** with `ImplicitUsings` and `Nullable` enabled.
@@ -208,9 +207,11 @@ generic `{engine}://` URL otherwise.
    managed.
 3. **Start shared LocalStack** (refcounted — §10). Idempotent across CLI runs.
 4. **Translate** config to services + resources.
-5. **Diff desired vs. observed.** Observe current Docker state and the cached
-   config hash; skip services already running and resources already present.
-   If nothing needs to change *and* the config hasn't drifted, return early.
+5. **Reconcile.** Every service goes through the plan each run — its
+   `StartAsync` is a reconcile that rebuilds the image (a cache hit when
+   unchanged) and recreates the container only when the image changed or it is
+   not running; datastores no-op when already running. Only **resources** are
+   diffed against LocalStack, to skip ones that already exist.
 6. **Build the plan** (`PlanBuilder.BuildUp`) — a topological sort (Kahn's
    algorithm) producing **layers**: layer 0 has everything with no
    dependencies, each later layer depends only on earlier ones. Cycles and
@@ -219,33 +220,36 @@ generic `{engine}://` URL otherwise.
    **within a layer run concurrently** (`Task.WhenAll`).
 8. **Wait for health** — poll each service's `HealthcheckAsync` (up to 60s).
 9. **Observe final state once** — this yields the dynamically-assigned host
-   ports needed for env generation and feeds drift state.
+   ports needed for env generation.
 10. **Generate env files** from that state (§8).
-11. **Persist `state.json`** with the config hash for next-run drift detection.
 
 Progress is surfaced through an `IProgress<OrchestratorStep>` that the CLI
 renders as a live Spectre.Console tree.
 
 ### 6.2 `down` (`Orchestrator.DownAsync`)
 
-`PlanBuilder.BuildDown` reuses the up-plan but:
+Teardown works from **live state**, not the config — it needs only the project
+name (read from config, unvalidated), so a broken config can never block a
+teardown. It:
 
-- **reverses the layer order** (dependents stop before their dependencies),
-- **rewrites each `StartServiceStep` as a `StopServiceStep`**, and
-- **drops all resource steps** — LocalStack resources are not torn down
-  per-project; LocalStack itself is stopped separately when its refcount hits
-  zero.
+- **removes every container** carrying this project's label (query Docker by
+  `managed-by` + `project`, stop + remove each),
+- **deletes the project's LocalStack resources by prefix** (`localdev-<project>-`,
+  enumerated via `ILocalStackInspector` and deleted through the resource
+  gateways),
+- **removes the project network**, and
+- **decrements the LocalStack refcount** — LocalStack stops only when no project
+  is left.
 
-Teardown runs with `continueOnError: true` — one stuck container must never
-block the rest. The project network is removed, the LocalStack refcount is
-decremented, and `state.json` is cleared. All steps are best-effort and logged.
+Every step is best-effort and logged; one stuck component never blocks the rest.
 
 ### 6.3 Plan vocabulary
 
 `Core/Plan/PlanStep.cs` defines a sealed record hierarchy
-(`StartServiceStep`, `StopServiceStep`, `CreateBucketStep`, `CreateQueueStep`,
-`CreateTopicStep`), so the executor dispatches by type with exhaustive
-`switch` — adding a step type surfaces every place that must handle it.
+(`StartServiceStep`, `CreateBucketStep`, `CreateQueueStep`, `CreateTopicStep`),
+so the executor dispatches by type with exhaustive `switch` — adding a step type
+surfaces every place that must handle it. The planner is **up-only**: teardown
+runs directly against live Docker/LocalStack state (§6.2), not through a plan.
 `Plan` = ordered `PlanLayer`s; `PlanLayer` = a set of independent `PlanStep`s.
 
 ---
@@ -343,24 +347,19 @@ so application code reads the same variable names it uses in a deployed stack.
 
 ## 9. State & Observation
 
-The tool is **stateless about what's running**: `Observer`
-(`Core/Observe/Observer.cs`) reconstructs a `State` snapshot by listing Docker
-containers filtered to the project's labels on **every command**. Names, types,
-running/health status, and published host port all come from Docker — never
-from a cache. This means external changes (a manually stopped container, a
-crash) are reflected immediately and the tool can never act on stale state.
+The tool holds **no persisted state**: current state is always *queried*, and
+the config is the *desired* state. `Observer` (`Core/Observe/Observer.cs`)
+reconstructs a `State` snapshot by listing Docker containers filtered to the
+project's labels on **every command**. Names, types, running/health status, and
+published host port all come from Docker — never from a cache. External changes
+(a manually stopped container, a crash) are therefore reflected immediately and
+the tool can never act on stale state.
 
-`state.json` (`Core/Observe/ProjectState.cs`, written to `.localdev/`) is a
-**convenience cache, not a source of truth**. It records the last successful
-`up` time, the config hash (for drift detection), and the services/resources
-and their ports — so the tool can answer questions like *"what port was my API
-assigned?"* even when Docker is unreachable, and can detect when the config has
-changed since the last `up`. It is rewritten after every `up` and cleared on
-`down`. The `Resources` portion of observed state flows through
-`ILocalStackInspector` (`LocalStack/Inspection/LocalStackInspector.cs`), which
-queries LocalStack for the live S3 buckets, SQS queues, and SNS topics. Because
-LocalStack is shared and its resources carry no project label, the inspector
-reports every resource in the instance rather than scoping to one project.
+The `Resources` portion of observed state flows through `ILocalStackInspector`
+(`LocalStack/Inspection/LocalStackInspector.cs`), which queries LocalStack for
+the live S3 buckets, SQS queues, and SNS topics and scopes them to the project
+by their `localdev-<project>-` name prefix (§7.x), reporting each under its
+logical config name.
 
 ---
 
@@ -412,7 +411,6 @@ all real work lives in the libraries. Output is rendered with Spectre.Console.
 | `up` | Bring the project up (idempotent). |
 | `down` | Tear the project down. |
 | `ps` / `ps --all` / `ps -o json` | Status for this project / all projects / machine-readable. |
-| `rebuild <component>` | Force image rebuild + recreate (uses `EcsService.StartAsync(forceRebuild)`). |
 | `recreate` | `down` then `up` — full reset. |
 | `doctor` | Environment health check: Docker reachability/version, config validity, `.dockerignore`, platform, LocalStack image. |
 | `clean` | Remove **all** localdev-managed containers, networks, and volumes. |

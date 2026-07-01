@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Docker.DotNet;
 using Docker.DotNet.Models;
 
@@ -220,15 +221,16 @@ public sealed class DockerClient : IDockerClient, IDisposable
             null, new Progress<JSONMessage>(), cts.Token);
     }
 
-    public async Task BuildImageAsync(
-        string contextDir, string dockerfile, string tag, CancellationToken ct = default)
+    public async Task<string> BuildImageAsync(
+        string contextDir, string dockerfile, string tag,
+        string? dockerignorePath = null, CancellationToken ct = default)
     {
+        var ignore = ReadDockerignore(dockerignorePath);
         var tempFile = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
         try
         {
             using var cts = WithTimeout(TimeSpan.FromSeconds(300), ct);
-            System.Formats.Tar.TarFile.CreateFromDirectory(
-                contextDir, tempFile, includeBaseDirectory: false);
+            CreateBuildContextTar(contextDir, tempFile, dockerfile, ignore);
 
             using var stream = File.OpenRead(tempFile);
             try
@@ -256,6 +258,69 @@ public sealed class DockerClient : IDockerClient, IDisposable
         finally
         {
             try { File.Delete(tempFile); } catch { }
+        }
+
+        var inspect = await Raw.Images.InspectImageAsync(tag, ct);
+        return inspect.ID;
+    }
+
+    /// <summary>Reads a <c>.dockerignore</c> file into compiled matchers. Missing
+    /// files yield no patterns. Patterns are anchored to the context root and
+    /// support <c>*</c> (single segment) and <c>**</c> (any depth).</summary>
+    private static List<Regex> ReadDockerignore(string? path)
+    {
+        if (path is null || !File.Exists(path))
+            return [];
+
+        return File.ReadAllLines(path)
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0 && !line.StartsWith('#') && line.Trim('/').Length > 0)
+            .Select(CompilePattern)
+            .ToList();
+    }
+
+    /// <summary>Matches a context-relative path against raw dockerignore patterns.
+    /// A directory pattern also matches everything beneath it.</summary>
+    internal static bool IsIgnored(string relativePath, params string[] patterns) =>
+        patterns.Select(CompilePattern).Any(r => r.IsMatch(relativePath.Replace('\\', '/')));
+
+    private static Regex CompilePattern(string pattern)
+    {
+        var body = Regex.Escape(pattern.Trim('/'))
+            .Replace(@"\*\*", ".*")
+            .Replace(@"\*", "[^/]*");
+        return new Regex($"^{body}(/.*)?$", RegexOptions.Compiled);
+    }
+
+    /// <summary>Tars the build context, skipping paths matched by
+    /// <paramref name="ignore"/>. The Dockerfile is always included even if a
+    /// pattern would match it, mirroring Docker's own behaviour.</summary>
+    private static void CreateBuildContextTar(
+        string contextDir, string tarPath, string dockerfile, List<Regex> ignore)
+    {
+        using var fs = File.Create(tarPath);
+        using var tar = new System.Formats.Tar.TarWriter(
+            fs, System.Formats.Tar.TarEntryFormat.Pax);
+        AddDirectory(tar, contextDir, "", dockerfile, ignore);
+    }
+
+    private static void AddDirectory(
+        System.Formats.Tar.TarWriter tar, string dir, string prefix,
+        string dockerfile, List<Regex> ignore)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(dir))
+        {
+            var relative = prefix.Length == 0
+                ? Path.GetFileName(entry)
+                : $"{prefix}/{Path.GetFileName(entry)}";
+
+            if (relative != dockerfile && ignore.Any(r => r.IsMatch(relative)))
+                continue;
+
+            if (Directory.Exists(entry))
+                AddDirectory(tar, entry, relative, dockerfile, ignore);
+            else
+                tar.WriteEntry(entry, relative);
         }
     }
 
@@ -445,6 +510,7 @@ public sealed class DockerClient : IDockerClient, IDisposable
             State = c.State,
             Health = c.Status.Contains("(unhealthy)") ? "unhealthy" :
                      c.Status.Contains("(healthy)") ? "healthy" : null,
+            ImageId = c.ImageID,
             Ports = c.Ports?.ToDictionary(p => (int)p.PrivatePort, p => (int)p.PublicPort),
             Labels = c.Labels?.ToDictionary(kv => kv.Key, kv => kv.Value)
         };

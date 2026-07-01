@@ -68,6 +68,17 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
     {
         var engine = _engineImage.Split(':')[0];
 
+        var existing = (await _docker.ListContainersAsync(ct: ct))
+            .FirstOrDefault(c => c.Name == ContainerName);
+        if (existing is { State: "running" })
+        {
+            _logger?.LogInformation("{Name} already running; leaving as-is", _cfg.Name);
+            _containerId = existing.Id;
+            return;
+        }
+        if (existing is not null)
+            await _docker.RemoveContainerAsync(ContainerName, ct);
+
         if (!await _docker.ImageExistsAsync(_engineImage, ct))
         {
             _logger?.LogInformation("Pulling {Image}...", _engineImage);

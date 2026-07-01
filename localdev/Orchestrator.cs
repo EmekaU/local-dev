@@ -7,19 +7,20 @@ using Localdev.Observe;
 using Localdev.Plan;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using LocaldevConfig = Localdev.Config.Config;
 
 namespace Localdev;
 
-/// <summary>Coordinates the full lifecycle: discover config, manage
-/// LocalStack, translate to services/resources, build plan, apply,
-/// health-check, and generate env files. Thin — all logic lives in
-/// the packages it wires together.</summary>
+/// <summary>Coordinates a project's lifecycle — config discovery, LocalStack,
+/// translation to services and resources, planning, apply, health, and env
+/// generation. Thin: the real work lives in the packages it wires together.</summary>
 public class Orchestrator
 {
     private readonly IDockerClient _docker;
     private readonly LocalStackManager _localStack;
     private readonly LocalStackProvider _provider;
     private readonly Observer _observer;
+    private readonly HealthChecker _health;
     private readonly ILogger _logger;
 
     public Orchestrator(IDockerClient docker, ILogger? logger = null)
@@ -28,198 +29,78 @@ public class Orchestrator
         _localStack = new LocalStackManager(docker, logger);
         _provider = new LocalStackProvider(logger);
         _observer = new Observer(docker, _provider.Inspector);
+        _health = new HealthChecker(logger);
         _logger = logger ?? NullLogger.Instance;
     }
 
-    /// <summary>Brings a project up. Idempotent — services already
-    /// running are skipped. Handles LocalStack, network, containers,
-    /// health checks, and env file generation.</summary>
     public async Task UpAsync(
         string? startDir = null,
         IProgress<OrchestratorStep>? progress = null,
         CancellationToken ct = default)
     {
-        var configPath = ConfigDiscover.Discover(startDir ?? ".");
-        Report("Config", "Loading...", OrchestratorStepStatus.Running);
-        var config = ConfigParser.Load(configPath);
-        var errors = ConfigValidator.Validate(config);
-        if (errors.Count > 0)
-            throw new ConfigException($"Validation failed:\n{string.Join('\n', errors)}");
-        Report("Config", $"Loaded ({config.Project})", OrchestratorStepStatus.Done);
-
+        var (config, configPath) = LoadAndReport(startDir, progress);
         var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
 
-        Report("Network", "Creating...", OrchestratorStepStatus.Running);
-        var projectNetwork = Naming.Network(config.Project);
-        await _docker.EnsureNetworkAsync(projectNetwork,
-            Labels.ProjectLabels(config.Project, "0.0.0"), ct);
-        Report("Network", projectNetwork, OrchestratorStepStatus.Done);
-
-        Report("LocalStack", "Starting...", OrchestratorStepStatus.Running);
+        await EnsureProjectNetwork(config, progress, ct);
         await _localStack.StartAsync(ct);
-        Report("LocalStack", "Ready", OrchestratorStepStatus.Done);
+        Report(progress, "LocalStack", "Ready", OrchestratorStepStatus.Done);
 
         var services = Translator.Services(config, projectRoot, _docker, _provider.Functions, _logger);
         var resources = Translator.Resources(config, _provider.Buckets, _provider.Queues, _provider.Topics);
+        var resourcesToCreate = await ResourcesToCreate(config.Project, resources, ct);
 
-        var observed = await _observer.ObserveAsync(config.Project, ct);
-        var runningNames = new HashSet<string>(
-            observed.Services.Where(s => s.Running).Select(s => s.Name));
-        var toStart = services.Where(s => !runningNames.Contains(s.Name)).ToList();
-
-        var existingResourceNames = new HashSet<string>(
-            observed.Resources.Where(r => r.Exists).Select(r => r.Name));
-        var toCreate = resources.Where(r => !existingResourceNames.Contains(r.Name)).ToList();
-
-        var configHash = ComputeConfigHash(configPath);
-        var cachedState = await ProjectState.LoadAsync(projectRoot, ct);
-        var configChanged = cachedState.ConfigHash is not null &&
-                            cachedState.ConfigHash != configHash;
-
-        if (toStart.Count == 0 && toCreate.Count == 0 && !configChanged)
+        if (services.Count == 0 && resourcesToCreate.Count == 0)
         {
             _logger.LogInformation("Project {Project} is already up", config.Project);
             return;
         }
 
-        if (configChanged)
-            _logger.LogInformation("Config changed — regenerating .env and restarting affected services");
+        await ApplyPlan(services, resourcesToCreate, progress, ct);
+        await _health.WaitAllAsync(services, ct);
+        Report(progress, "Health", "All services healthy", OrchestratorStepStatus.Done);
 
-        Report("Plan", "Building execution plan...", OrchestratorStepStatus.Running);
-        var plan = PlanBuilder.BuildUp(toStart, toCreate);
-        var executor = new Executor(toStart, toCreate);
-
-        var stepProgress = new Progress<PlanStep>(step =>
-        {
-            Report(step.Name, step switch
-            {
-                StartServiceStep => "Starting...",
-                CreateBucketStep => "Creating S3 bucket...",
-                CreateQueueStep => "Creating SQS queue...",
-                CreateTopicStep => "Creating SNS topic...",
-                _ => "Running..."
-            }, OrchestratorStepStatus.Running);
-        });
-
-        Report("Apply", "Applying...", OrchestratorStepStatus.Running);
-        try
-        {
-            await executor.ExecuteAsync(plan, stepProgress, ct: ct);
-        }
-        catch (Exception ex)
-        {
-            Report("Apply", ex.Message, OrchestratorStepStatus.Failed);
-            throw;
-        }
-
-        foreach (var svc in toStart)
-            Report(svc.Name, "Started", OrchestratorStepStatus.Done);
-        foreach (var res in toCreate)
-            Report(res.Name, "Created", OrchestratorStepStatus.Done);
-
-        Report("Health", "Waiting for services to become healthy...", OrchestratorStepStatus.Running);
-        await WaitForHealthy(toStart, ct);
-        Report("Health", "All services healthy", OrchestratorStepStatus.Done);
-
-        var finalState = await _observer.ObserveAsync(config.Project, ct);
-        var hostPorts = finalState.Services
-            .Where(s => s.HostPort is not null)
-            .ToDictionary(s => s.Name, s => s.HostPort!.Value);
-
-        Report("Env", "Generating .env...", OrchestratorStepStatus.Running);
-        var contributors = Translator.EnvContributors(services, resources);
-        var hostEnv = EnvGenerator.GenerateHostEnv(contributors, hostPorts);
-        var containerEnv = EnvGenerator.Generate(contributors);
-        await EnvGenerator.WriteEnvFileAsync(projectRoot, hostEnv, ct);
-        await EnvGenerator.WriteContainerEnvAsync(projectRoot, containerEnv, ct);
-        Report("Env", ".env written", OrchestratorStepStatus.Done);
-
-        var projectState = ProjectState.FromObserverState(finalState, configHash);
-        await projectState.SaveAsync(projectRoot, ct);
+        await GenerateEnv(config, projectRoot, services, resources, progress, ct);
 
         _logger.LogInformation("Project {Project} is up", config.Project);
-        return;
-
-        void Report(string phase, string detail, OrchestratorStepStatus status) =>
-            progress?.Report(new OrchestratorStep(phase, detail, status));
     }
 
-    /// <summary>Tears a project down. Idempotent. Stops containers,
-    /// removes networks, and handles LocalStack refcounting. Failures
-    /// in individual components are logged and skipped — one stuck
-    /// container should never prevent the rest from tearing down.</summary>
+    /// <summary>Tears the project down from live state alone — no config needed
+    /// beyond the project name. Removes every container carrying the project
+    /// label, deletes the project's LocalStack resources by prefix, removes the
+    /// network, and releases the shared LocalStack. Best-effort throughout.</summary>
     public async Task DownAsync(
         string? startDir = null, CancellationToken ct = default)
     {
-        var configPath = ConfigDiscover.Discover(startDir ?? ".");
-        var config = ConfigParser.Load(configPath);
-        var errors = ConfigValidator.Validate(config);
-        if (errors.Count > 0)
-            throw new ConfigException(
-                $"Validation failed:\n{string.Join('\n', errors)}");
+        var project = DiscoverProject(startDir);
 
-        var projectRoot = Path.GetDirectoryName(Path.GetDirectoryName(configPath))!;
+        var containers = await _docker.ListContainersAsync(
+            new Dictionary<string, string>
+            {
+                [Labels.ManagedBy] = Labels.ManagedByValue,
+                [Labels.Project] = project
+            }, ct: ct);
 
-        var services = Translator.Services(config, projectRoot, _docker, _provider.Functions, _logger);
-        var resources = Translator.Resources(config, _provider.Buckets, _provider.Queues, _provider.Topics);
+        foreach (var c in containers)
+            await TryOrLog(async () =>
+            {
+                await _docker.StopContainerAsync(c.Name, ct);
+                await _docker.RemoveContainerAsync(c.Name, ct);
+            }, $"container {c.Name}");
 
-        var plan = PlanBuilder.BuildDown(services, resources);
-        var executor = new Executor(services, resources);
+        // TODO(lambda): this tears down containers and S3/SQS/SNS by prefix, but
+        // not Lambda functions — they live inside LocalStack (not as containers)
+        // and are not prefixed or listed by the inspector. When Lambda is
+        // productionized, prefix function names and delete the project's
+        // functions here too. The teardown logic currently sits unused in
+        // LambdaService.StopAsync (RemoveEventSources + DeleteFunction).
+        await DeleteProjectResources(project, ct);
 
-        var failures = new List<string>();
+        await TryOrLog(() => _docker.RemoveNetworkAsync(Naming.Network(project), ct), "network");
+        await TryOrLog(() => _localStack.StopAsync(ct), "LocalStack");
 
-        try
-        {
-            await executor.ExecuteAsync(plan, continueOnError: true, ct: ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error during teardown");
-            failures.Add(ex.Message);
-        }
-
-        try
-        {
-            var projectNetwork = Naming.Network(config.Project);
-            await _docker.RemoveNetworkAsync(projectNetwork, ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to remove project network");
-        }
-
-        try
-        {
-            await _localStack.StopAsync(ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to stop LocalStack");
-        }
-
-        if (failures.Count > 0)
-        {
-            _logger.LogWarning(
-                "Project {Project} torn down with {Count} failure(s):\n{Details}",
-                config.Project, failures.Count, string.Join('\n', failures));
-        }
-        else
-        {
-            _logger.LogInformation("Project {Project} torn down", config.Project);
-        }
-
-        try
-        {
-            var state = ProjectState.Empty(config.Project);
-            await state.SaveAsync(projectRoot, ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to write state.json");
-        }
+        _logger.LogInformation("Project {Project} torn down", project);
     }
 
-    /// <summary>Returns the observed state of a project.</summary>
     public async Task<State> StatusAsync(
         string? startDir = null, CancellationToken ct = default)
     {
@@ -228,41 +109,141 @@ public class Orchestrator
         return await _observer.ObserveAsync(config.Project, ct);
     }
 
-    private static string ComputeConfigHash(string configPath)
+    private static void Report(
+        IProgress<OrchestratorStep>? progress,
+        string phase, string detail, OrchestratorStepStatus status) =>
+        progress?.Report(new OrchestratorStep(phase, detail, status));
+
+    private static (LocaldevConfig config, string configPath) LoadConfig(string? startDir)
     {
+        var configPath = ConfigDiscover.Discover(startDir ?? ".");
+        var config = ConfigParser.Load(configPath);
+        var errors = ConfigValidator.Validate(config);
+        if (errors.Count > 0)
+            throw new ConfigException($"Validation failed:\n{string.Join('\n', errors)}");
+        return (config, configPath);
+    }
+
+    private static (LocaldevConfig config, string configPath) LoadAndReport(
+        string? startDir, IProgress<OrchestratorStep>? progress)
+    {
+        Report(progress, "Config", "Loading...", OrchestratorStepStatus.Running);
+        var (config, configPath) = LoadConfig(startDir);
+        Report(progress, "Config", $"Loaded ({config.Project})", OrchestratorStepStatus.Done);
+        return (config, configPath);
+    }
+
+    /// <summary>Reads only the project name — enough to tear down without
+    /// validating or translating the rest of the config.</summary>
+    private static string DiscoverProject(string? startDir)
+    {
+        var configPath = ConfigDiscover.Discover(startDir ?? ".");
+        return ConfigParser.Load(configPath).Project;
+    }
+
+    private async Task EnsureProjectNetwork(
+        LocaldevConfig config,
+        IProgress<OrchestratorStep>? progress,
+        CancellationToken ct)
+    {
+        Report(progress, "Network", "Creating...", OrchestratorStepStatus.Running);
+        var network = Naming.Network(config.Project);
+        await _docker.EnsureNetworkAsync(network,
+            Labels.ProjectLabels(config.Project, "0.0.0"), ct);
+        Report(progress, "Network", network, OrchestratorStepStatus.Done);
+    }
+
+    private async Task<List<IResource>> ResourcesToCreate(
+        string project, IReadOnlyList<IResource> resources, CancellationToken ct)
+    {
+        var observed = await _observer.ObserveAsync(project, ct);
+        var existing = new HashSet<string>(
+            observed.Resources.Where(r => r.Exists).Select(r => r.Name));
+        return resources.Where(r => !existing.Contains(r.Name)).ToList();
+    }
+
+    private async Task DeleteProjectResources(string project, CancellationToken ct)
+    {
+        var resources = await _provider.Inspector.ListResourcesAsync(project, ct);
+        foreach (var r in resources)
+        {
+            var physical = Naming.Resource(project, r.Name);
+            await TryOrLog(() => r.Type switch
+            {
+                "s3" => _provider.Buckets.DeleteBucketAsync(physical, ct),
+                "sqs" => _provider.Queues.DeleteQueueAsync(physical, ct),
+                "sns" => _provider.Topics.DeleteTopicAsync(physical, ct),
+                _ => Task.CompletedTask
+            }, $"resource {r.Name}");
+        }
+    }
+
+    private async Task ApplyPlan(
+        IReadOnlyList<IService> services,
+        IReadOnlyList<IResource> resources,
+        IProgress<OrchestratorStep>? progress,
+        CancellationToken ct)
+    {
+        Report(progress, "Plan", "Building execution plan...", OrchestratorStepStatus.Running);
+        var plan = PlanBuilder.BuildUp(services, resources);
+        var executor = new Executor(services, resources);
+
+        var stepProgress = new Progress<PlanStep>(step =>
+        {
+            var detail = step switch
+            {
+                StartServiceStep => "Starting...",
+                CreateBucketStep => "Creating S3 bucket...",
+                CreateQueueStep => "Creating SQS queue...",
+                CreateTopicStep => "Creating SNS topic...",
+                _ => "Running..."
+            };
+            Report(progress, step.Name, detail, OrchestratorStepStatus.Running);
+        });
+
+        Report(progress, "Apply", "Applying...", OrchestratorStepStatus.Running);
         try
         {
-            var bytes = File.ReadAllBytes(configPath);
-            var hash = System.Security.Cryptography.SHA256.HashData(bytes);
-            return Convert.ToHexStringLower(hash);
+            await executor.ExecuteAsync(plan, stepProgress, ct: ct);
         }
-        catch
+        catch (Exception ex)
         {
-            return string.Empty;
+            Report(progress, "Apply", ex.Message, OrchestratorStepStatus.Failed);
+            throw;
         }
+
+        foreach (var svc in services)
+            Report(progress, svc.Name, "Started", OrchestratorStepStatus.Done);
+        foreach (var res in resources)
+            Report(progress, res.Name, "Created", OrchestratorStepStatus.Done);
     }
 
-    private async Task WaitForHealthy(
-        IReadOnlyList<IService> services, CancellationToken ct)
+    private async Task GenerateEnv(
+        LocaldevConfig config,
+        string projectRoot,
+        IReadOnlyList<IService> services,
+        IReadOnlyList<IResource> resources,
+        IProgress<OrchestratorStep>? progress,
+        CancellationToken ct)
     {
-        await Task.WhenAll(services.Select(svc => WaitForSingleHealthy(svc, ct)));
+        Report(progress, "Env", "Generating .env...", OrchestratorStepStatus.Running);
+        var finalState = await _observer.ObserveAsync(config.Project, ct);
+
+        var hostPorts = finalState.Services
+            .Where(s => s.HostPort is not null)
+            .ToDictionary(s => s.Name, s => s.HostPort!.Value);
+
+        var contributors = Translator.EnvContributors(services, resources);
+        var hostEnv = EnvGenerator.GenerateHostEnv(contributors, hostPorts);
+        var containerEnv = EnvGenerator.Generate(contributors);
+        await EnvGenerator.WriteEnvFileAsync(projectRoot, hostEnv, ct);
+        await EnvGenerator.WriteContainerEnvAsync(projectRoot, containerEnv, ct);
+        Report(progress, "Env", ".env written", OrchestratorStepStatus.Done);
     }
 
-    private async Task WaitForSingleHealthy(IService svc, CancellationToken ct)
+    private async Task TryOrLog(Func<Task> action, string label)
     {
-        _logger.LogInformation("Waiting for {Name} to be healthy...", svc.Name);
-        for (var i = 0; i < 60; i++)
-        {
-            var err = await svc.HealthcheckAsync(ct);
-            if (err is null)
-            {
-                _logger.LogInformation("{Name} is healthy", svc.Name);
-                return;
-            }
-            if (i == 59)
-                throw new InvalidOperationException(
-                    $"{svc.Name} did not become healthy within 60s: {err.Message}");
-            await Task.Delay(1000, ct);
-        }
+        try { await action(); }
+        catch (Exception ex) { _logger.LogWarning(ex, "Failed during {Label}", label); }
     }
 }

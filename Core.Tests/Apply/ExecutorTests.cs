@@ -27,21 +27,6 @@ public class ExecutorTests
     }
 
     [Fact]
-    public async Task ExecuteAsync_StopService_CallsStopAsync()
-    {
-        var svc = new TrackedService("api");
-        var executor = new Executor([svc], []);
-        var plan = new LocalPlan([
-            new PlanLayer([new StopServiceStep("api")])
-        ]);
-
-        await executor.ExecuteAsync(plan);
-
-        Assert.True(svc.StopCalled);
-        Assert.False(svc.StartCalled);
-    }
-
-    [Fact]
     public async Task ExecuteAsync_MultipleLayers_RunsSequentially()
     {
         var order = new List<string>();

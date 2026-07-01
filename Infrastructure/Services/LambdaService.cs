@@ -12,17 +12,19 @@ internal sealed class LambdaService : IService, IEnvContributor
 {
     private readonly LambdaFunction _cfg;
     private readonly string _project;
+    private readonly string _projectRoot;
     private readonly IDockerClient _docker;
     private readonly IFunctionGateway _localStack;
     private readonly ILogger? _logger;
     private string? _functionArn;
 
     public LambdaService(
-        LambdaFunction cfg, string project, IDockerClient docker,
-        IFunctionGateway localStack, ILogger? logger = null)
+        LambdaFunction cfg, string project, string projectRoot,
+        IDockerClient docker, IFunctionGateway localStack, ILogger? logger = null)
     {
         _cfg = cfg;
         _project = project;
+        _projectRoot = projectRoot;
         _docker = docker;
         _localStack = localStack;
         _logger = logger;
@@ -31,12 +33,13 @@ internal sealed class LambdaService : IService, IEnvContributor
     public string Name => _cfg.Name;
     public IReadOnlyList<string> DependsOn => _cfg.DependsOn;
 
+    private string DockerignorePath => Path.Combine(_projectRoot, ".localdev", ".dockerignore");
+
     public async Task StartAsync(CancellationToken ct)
     {
         var imageTag = $"localdev-lambda-{_project}-{_cfg.Name}:latest";
-        var dockerfilePath = _cfg.Dockerfile;
-        var contextDir = Path.GetDirectoryName(
-            Path.GetFullPath(dockerfilePath)) ?? ".";
+        var dockerfilePath = Path.GetFullPath(Path.Combine(_projectRoot, _cfg.Dockerfile));
+        var contextDir = Path.GetDirectoryName(dockerfilePath) ?? ".";
 
         if (!await _docker.ImageExistsAsync(imageTag, ct))
         {
@@ -44,7 +47,7 @@ internal sealed class LambdaService : IService, IEnvContributor
                 "Building Lambda {Name} from {Dockerfile}...",
                 _cfg.Name, Path.GetFileName(dockerfilePath));
             await _docker.BuildImageAsync(
-                contextDir, Path.GetFileName(dockerfilePath), imageTag, ct);
+                contextDir, Path.GetFileName(dockerfilePath), imageTag, DockerignorePath, ct);
         }
 
         _functionArn = await _localStack.RegisterFunctionAsync(
@@ -105,15 +108,15 @@ internal sealed class LambdaService : IService, IEnvContributor
                 {
                     case "s3":
                         await _localStack.WireS3TriggerAsync(
-                            _cfg.Name, _functionArn, ev.Bucket, ev.S3Events, ct);
+                            _cfg.Name, _functionArn, Naming.Resource(_project, ev.Bucket), ev.S3Events, ct);
                         break;
                     case "sqs":
                         await _localStack.WireSqsTriggerAsync(
-                            _cfg.Name, ev.Queue, ev.BatchSize, ct);
+                            _cfg.Name, Naming.Resource(_project, ev.Queue), ev.BatchSize, ct);
                         break;
                     case "sns":
                         await _localStack.WireSnsTriggerAsync(
-                            _cfg.Name, _functionArn, ev.Topic, ct);
+                            _cfg.Name, _functionArn, Naming.Resource(_project, ev.Topic), ct);
                         break;
                     case "api":
                         _logger?.LogInformation(

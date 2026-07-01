@@ -29,9 +29,11 @@ public interface IDockerClient
     /// <summary>Pulls an image from its registry.</summary>
     Task PullImageAsync(string image, CancellationToken ct = default);
 
-    /// <summary>Builds an image from a Dockerfile in the given context directory.</summary>
-    Task BuildImageAsync(string contextDir, string dockerfile, string tag,
-        CancellationToken ct = default);
+    /// <summary>Builds an image from a Dockerfile in the given context directory,
+    /// excluding paths matched by the <paramref name="dockerignorePath"/> file if
+    /// supplied, and returns the built image's id.</summary>
+    Task<string> BuildImageAsync(string contextDir, string dockerfile, string tag,
+        string? dockerignorePath = null, CancellationToken ct = default);
 
     /// <summary>Determines whether an image exists locally.</summary>
     Task<bool> ImageExistsAsync(string image, CancellationToken ct = default);

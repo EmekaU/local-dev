@@ -29,6 +29,7 @@ public static partial class ConfigValidator
         ValidateEcs(cfg.Ecs, names, errors);
         ValidateLambdas(cfg.Lambdas, names, cfg.Resources, errors);
         ValidateDatastores(cfg.Datastores, errors);
+        ValidateResources(cfg.Resources, errors);
         return errors;
     }
 
@@ -171,6 +172,19 @@ public static partial class ConfigValidator
 
     private static bool TopicDeclared(string name, List<SNSTopic> topics) =>
         topics.Any(t => t.Name == name);
+
+    private static void ValidateResources(Resources resources, List<string> errors)
+    {
+        foreach (var name in resources.S3.Select(b => b.Name))
+            if (!NameRegex.IsMatch(name))
+                errors.Add($"invalid s3 bucket name \"{name}\": must match {NameRegex}");
+        foreach (var name in resources.SQS.Select(q => q.Name))
+            if (!NameRegex.IsMatch(name))
+                errors.Add($"invalid sqs queue name \"{name}\": must match {NameRegex}");
+        foreach (var name in resources.SNS.Select(t => t.Name))
+            if (!NameRegex.IsMatch(name))
+                errors.Add($"invalid sns topic name \"{name}\": must match {NameRegex}");
+    }
 
     private static void ValidateDatastores(List<Datastore> datastores, List<string> errors)
     {

@@ -49,6 +49,11 @@ public sealed record ContainerInfo
     public required string Name { get; init; }
     public required string State { get; init; }
     public string? Health { get; init; }
+
+    /// <summary>The id of the image the container was created from, used to
+    /// detect when a rebuilt image no longer matches the running container.</summary>
+    public string? ImageId { get; init; }
+
     public Dictionary<int, int>? Ports { get; init; }
     public Dictionary<string, string>? Labels { get; init; }
 }

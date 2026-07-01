@@ -31,7 +31,7 @@ public class Observer(IDockerClient docker, ILocalStackInspector localStack)
         {
             Project = project,
             Services = services,
-            Resources = await localStack.ListResourcesAsync(ct)
+            Resources = await localStack.ListResourcesAsync(project, ct)
         };
     }
 }

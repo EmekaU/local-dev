@@ -18,30 +18,6 @@ public static class PlanBuilder
         return new Plan(layers);
     }
 
-    /// <summary>Builds a down plan by reversing the up dependency order so
-    /// dependents stop before their dependencies. Service steps become stop
-    /// steps; resource creation steps become deletion steps.</summary>
-    public static Plan BuildDown(
-        IReadOnlyList<IService> services, IReadOnlyList<IResource> resources)
-    {
-        var up = BuildUp(services, resources);
-        var reversed = up.Layers
-            .Reverse()
-            .Select(layer => new PlanLayer(layer.Steps
-                .Select<PlanStep, PlanStep>(step => step switch
-                {
-                    StartServiceStep s => new StopServiceStep(s.Name),
-                    CreateBucketStep b => new DeleteResourceStep(b.Name, "s3"),
-                    CreateQueueStep q => new DeleteResourceStep(q.Name, "sqs"),
-                    CreateTopicStep t => new DeleteResourceStep(t.Name, "sns"),
-                    _ => throw new InvalidOperationException(
-                        $"Unexpected step type in plan: {step.GetType().Name}")
-                })
-                .ToList()))
-            .ToList();
-        return new Plan(reversed);
-    }
-
     private sealed record Node(
         string Name, IReadOnlyList<string> DependsOn, IReadOnlyList<PlanStep> Steps);
 

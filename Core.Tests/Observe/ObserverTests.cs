@@ -13,7 +13,7 @@ public class ObserverTests
     public ObserverTests()
     {
         _inspector
-            .Setup(i => i.ListResourcesAsync(It.IsAny<CancellationToken>()))
+            .Setup(i => i.ListResourcesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
     }
 

@@ -41,11 +41,9 @@ public class Executor
             await (step switch
             {
                 StartServiceStep s => _services[s.Name].StartAsync(ct),
-                StopServiceStep s => _services[s.Name].StopAsync(ct),
                 CreateBucketStep s => _resources[s.Name].CreateAsync(ct),
                 CreateQueueStep s => _resources[s.Name].CreateAsync(ct),
                 CreateTopicStep s => _resources[s.Name].CreateAsync(ct),
-                DeleteResourceStep s => _resources[s.Name].DeleteAsync(ct),
                 _ => throw new InvalidOperationException($"Unknown step type: {step.GetType().Name}")
             });
         }

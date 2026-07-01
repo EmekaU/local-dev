@@ -19,11 +19,11 @@ public static class Translator
     {
         var services = new List<IService>();
         foreach (var ecs in cfg.Ecs)
-            services.Add(new EcsService(ecs, cfg.Project, docker, logger));
+            services.Add(new EcsService(ecs, cfg.Project, projectRoot, docker, logger));
         foreach (var ds in cfg.Datastores)
             services.Add(new DatastoreService(ds, projectRoot, cfg.Project, docker, logger));
         foreach (var lambda in cfg.Lambdas)
-            services.Add(new LambdaService(lambda, cfg.Project, docker, functions, logger));
+            services.Add(new LambdaService(lambda, cfg.Project, projectRoot, docker, functions, logger));
         return services;
     }
 
@@ -33,11 +33,11 @@ public static class Translator
     {
         var resources = new List<IResource>();
         foreach (var s3 in cfg.Resources.S3)
-            resources.Add(new S3BucketResource(s3, buckets));
+            resources.Add(new S3BucketResource(s3, cfg.Project, buckets));
         foreach (var sqs in cfg.Resources.SQS)
-            resources.Add(new SqsQueueResource(sqs, queues));
+            resources.Add(new SqsQueueResource(sqs, cfg.Project, queues));
         foreach (var sns in cfg.Resources.SNS)
-            resources.Add(new SnsTopicResource(sns, topics));
+            resources.Add(new SnsTopicResource(sns, cfg.Project, topics));
         return resources;
     }
 

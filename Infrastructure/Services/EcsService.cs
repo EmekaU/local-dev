@@ -7,19 +7,22 @@ namespace Localdev.Services;
 
 /// <summary>A long-running ECS-style container. Builds the Dockerfile,
 /// creates the container, starts it, and waits for health.</summary>
-public sealed class EcsService : IService
+internal sealed class EcsService : IService
 {
     private readonly EcsComponent _cfg;
     private readonly string _project;
+    private readonly string _projectRoot;
     private readonly IDockerClient _docker;
     private readonly ILogger? _logger;
     private string? _containerId;
 
     public EcsService(
-        EcsComponent cfg, string project, IDockerClient docker, ILogger? logger = null)
+        EcsComponent cfg, string project, string projectRoot,
+        IDockerClient docker, ILogger? logger = null)
     {
         _cfg = cfg;
         _project = project;
+        _projectRoot = projectRoot;
         _docker = docker;
         _logger = logger;
     }
@@ -28,26 +31,36 @@ public sealed class EcsService : IService
     public IReadOnlyList<string> DependsOn => _cfg.DependsOn;
 
     private string ContainerName => Naming.Container(_project, _cfg.Name);
+    private string DockerignorePath => Path.Combine(_projectRoot, ".localdev", ".dockerignore");
 
+    /// <summary>Reconciles the container to its Dockerfile: rebuilds the image
+    /// (an unchanged build is a cheap cache hit) and recreates the container only
+    /// when the image changed or when it is not running.</summary>
     public async Task StartAsync(CancellationToken ct)
     {
-        await StartAsync(forceRebuild: false, ct);
-    }
-
-    /// <summary>Builds the image (forced when <paramref name="forceRebuild"/> is
-    /// set), then creates and starts the container.</summary>
-    public async Task StartAsync(bool forceRebuild, CancellationToken ct)
-    {
         var tag = $"localdev-{_project}-{_cfg.Name}:latest";
-        var contextDir = Path.GetDirectoryName(
-            Path.GetFullPath(_cfg.Dockerfile)) ?? ".";
+        var dockerfile = Path.GetFullPath(Path.Combine(_projectRoot, _cfg.Dockerfile));
+        var contextDir = Path.GetDirectoryName(dockerfile) ?? ".";
 
-        if (forceRebuild || !await _docker.ImageExistsAsync(tag, ct))
+        _logger?.LogInformation("Building {Name} from {Dockerfile}...",
+            _cfg.Name, _cfg.Dockerfile);
+        var imageId = await _docker.BuildImageAsync(
+            contextDir, Path.GetFileName(dockerfile), tag, DockerignorePath, ct);
+
+        var running = (await _docker.ListContainersAsync(ct: ct))
+            .FirstOrDefault(c => c.Name == ContainerName);
+
+        if (running is { State: "running" } && running.ImageId == imageId)
         {
-            _logger?.LogInformation("Building {Name} from {Dockerfile}...",
-                _cfg.Name, _cfg.Dockerfile);
-            await _docker.BuildImageAsync(contextDir,
-                Path.GetFileName(_cfg.Dockerfile), tag, ct);
+            _logger?.LogInformation("{Name} is up to date", _cfg.Name);
+            _containerId = running.Id;
+            return;
+        }
+
+        if (running is not null)
+        {
+            await _docker.StopContainerAsync(ContainerName, ct);
+            await _docker.RemoveContainerAsync(ContainerName, ct);
         }
 
         var spec = new ContainerSpec

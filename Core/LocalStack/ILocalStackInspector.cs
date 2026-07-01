@@ -7,6 +7,8 @@ namespace Localdev.LocalStack;
 /// see. AWS-SDK-free; implemented in the LocalStack assembly.</summary>
 public interface ILocalStackInspector
 {
-    /// <summary>Returns the resources currently present in LocalStack.</summary>
-    Task<IReadOnlyList<ResourceState>> ListResourcesAsync(CancellationToken ct = default);
+    /// <summary>Returns the resources in LocalStack that belong to the given
+    /// project, reported under their logical (config) names.</summary>
+    Task<IReadOnlyList<ResourceState>> ListResourcesAsync(
+        string project, CancellationToken ct = default);
 }
