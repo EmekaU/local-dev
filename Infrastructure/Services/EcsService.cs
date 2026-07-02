@@ -7,96 +7,90 @@ namespace Localdev.Services;
 
 /// <summary>A long-running ECS-style container. Builds the Dockerfile,
 /// creates the container, starts it, and waits for health.</summary>
-internal sealed class EcsService : IService
+internal sealed class EcsService(
+    EcsComponent cfg,
+    string project,
+    string projectRoot,
+    IDockerClient docker,
+    ILogger? logger = null)
+    : IService
 {
-    private readonly EcsComponent _cfg;
-    private readonly string _project;
-    private readonly string _projectRoot;
-    private readonly IDockerClient _docker;
-    private readonly ILogger? _logger;
     private string? _containerId;
 
-    public EcsService(
-        EcsComponent cfg, string project, string projectRoot,
-        IDockerClient docker, ILogger? logger = null)
-    {
-        _cfg = cfg;
-        _project = project;
-        _projectRoot = projectRoot;
-        _docker = docker;
-        _logger = logger;
-    }
+    public string Name => cfg.Name;
+    public IReadOnlyList<string> DependsOn => cfg.DependsOn;
 
-    public string Name => _cfg.Name;
-    public IReadOnlyList<string> DependsOn => _cfg.DependsOn;
+    private string ContainerName => Naming.Container(project, cfg.Name);
+    private string DockerIgnorePath => Path.Combine(projectRoot, ".localdev", ".dockerignore");
 
-    private string ContainerName => Naming.Container(_project, _cfg.Name);
-    private string DockerignorePath => Path.Combine(_projectRoot, ".localdev", ".dockerignore");
-
-    /// <summary>Reconciles the container to its Dockerfile: rebuilds the image
-    /// (an unchanged build is a cheap cache hit) and recreates the container only
-    /// when the image changed or when it is not running.</summary>
+    /// <summary>Reconciles the container to its config and Dockerfile: rebuilds
+    /// the image (an unchanged build is a cheap cache hit) and recreates the
+    /// container only when the image changed, the config-derived spec changed
+    /// (port, env, volumes, healthcheck), or it is not running.</summary>
     public async Task StartAsync(CancellationToken ct)
     {
-        var tag = $"localdev-{_project}-{_cfg.Name}:latest";
-        var dockerfile = Path.GetFullPath(Path.Combine(_projectRoot, _cfg.Dockerfile));
+        var tag = $"localdev-{project}-{cfg.Name}:latest";
+        var dockerfile = Path.GetFullPath(Path.Combine(projectRoot, cfg.Dockerfile));
         var contextDir = Path.GetDirectoryName(dockerfile) ?? ".";
 
-        _logger?.LogInformation("Building {Name} from {Dockerfile}...",
-            _cfg.Name, _cfg.Dockerfile);
-        var imageId = await _docker.BuildImageAsync(
-            contextDir, Path.GetFileName(dockerfile), tag, DockerignorePath, ct);
+        logger?.LogInformation("Building {Name} from {Dockerfile}...",
+            cfg.Name, cfg.Dockerfile);
+        var imageId = await docker.BuildImageAsync(
+            contextDir, Path.GetFileName(dockerfile), tag, DockerIgnorePath, ct);
 
-        var running = (await _docker.ListContainersAsync(ct: ct))
+        var specHash = ComputeSpecHash();
+        var running = (await docker.ListContainersAsync(ct: ct))
             .FirstOrDefault(c => c.Name == ContainerName);
 
-        if (running is { State: "running" } && running.ImageId == imageId)
+        if (running is { State: "running" } && running.ImageId == imageId &&
+            running.Labels?.GetValueOrDefault(Labels.SpecHash) == specHash)
         {
-            _logger?.LogInformation("{Name} is up to date", _cfg.Name);
+            logger?.LogInformation("{Name} is up to date", cfg.Name);
             _containerId = running.Id;
             return;
         }
 
         if (running is not null)
         {
-            await _docker.StopContainerAsync(ContainerName, ct);
-            await _docker.RemoveContainerAsync(ContainerName, ct);
+            await docker.StopContainerAsync(ContainerName, ct);
+            await docker.RemoveContainerAsync(ContainerName, ct);
         }
 
         var spec = new ContainerSpec
         {
-            Name = Naming.Container(_project, _cfg.Name),
+            Name = Naming.Container(project, cfg.Name),
             Image = tag,
-            Env = _cfg.Env.Count > 0 ? _cfg.Env : null,
-            Ports = _cfg.Port > 0
-                ? new Dictionary<int, int> { [_cfg.Port] = 0 }
+            Env = cfg.Env.Count > 0 ? cfg.Env : null,
+            Ports = cfg.Port > 0
+                ? new Dictionary<int, int> { [cfg.Port] = cfg.Port }
                 : null,
-            Volumes = _cfg.Volumes
+            Volumes = cfg.Volumes
                 .Select(ParseVolume)
                 .Where(v => v is not null)
                 .Cast<VolumeMount>()
                 .ToList(),
-            Networks = [Naming.Network(_project), LocalStackDefaults.NetworkName],
-            Aliases = [_cfg.Name],
+            Networks = [Naming.Network(project), LocalStackDefaults.NetworkName],
+            Aliases = [cfg.Name],
             Healthcheck = BuildHealthcheck(),
             Labels = new Dictionary<string, string>
             {
                 [Labels.ManagedBy] = Labels.ManagedByValue,
-                [Labels.Project] = _project,
-                [Labels.Component] = _cfg.Name,
-                [Labels.ComponentType] = "ecs"
+                [Labels.Project] = project,
+                [Labels.Component] = cfg.Name,
+                [Labels.ComponentType] = "ecs",
+                [Labels.SpecHash] = specHash
             }
         };
 
-        _logger?.LogInformation("Creating container {Name}...", _cfg.Name);
-        _containerId = await _docker.CreateContainerAsync(spec, ct);
-        _logger?.LogInformation("{Name} started (id={Id})", _cfg.Name, _containerId);
+        logger?.LogInformation("Creating container {Name}...", cfg.Name);
+        _containerId = await docker.CreateContainerAsync(spec, ct);
+        logger?.LogInformation("{Name} started (id={Id})", cfg.Name, _containerId);
     }
 
     public async Task StopAsync(CancellationToken ct)
     {
-        await _docker.StopContainerAsync(ContainerName, ct);
-        await _docker.RemoveContainerAsync(ContainerName, ct);
+        await docker.StopContainerAsync(ContainerName, ct);
+        await docker.RemoveContainerAsync(ContainerName, ct);
         _containerId = null;
     }
 
@@ -104,17 +98,17 @@ internal sealed class EcsService : IService
     {
         try
         {
-            var containers = await _docker.ListContainersAsync(ct: ct);
+            var containers = await docker.ListContainersAsync(ct: ct);
             var container = containers.FirstOrDefault(c => c.Name == ContainerName);
             if (container is null)
-                return new InvalidOperationException($"Container {_cfg.Name} not found");
+                return new InvalidOperationException($"Container {cfg.Name} not found");
 
             if (container.State != "running")
                 return new InvalidOperationException(
-                    $"Container {_cfg.Name} is {container.State}");
+                    $"Container {cfg.Name} is {container.State}");
 
-            return container.Health == "unhealthy"
-                ? new InvalidOperationException($"Container {_cfg.Name} is unhealthy")
+            return container.Health is "unhealthy" or "starting"
+                ? new InvalidOperationException($"Container {cfg.Name} is {container.Health}")
                 : null;
         }
         catch (Exception ex)
@@ -125,11 +119,11 @@ internal sealed class EcsService : IService
 
     private ContainerHealthcheck? BuildHealthcheck()
     {
-        if (!string.IsNullOrEmpty(_cfg.HealthEndpoint))
+        if (!string.IsNullOrEmpty(cfg.HealthEndpoint))
         {
             return new ContainerHealthcheck
             {
-                Test = ["CMD", "curl", "-f", $"http://localhost:{_cfg.Port}/{_cfg.HealthEndpoint.TrimStart('/')}"],
+                Test = ["CMD", "curl", "-f", $"http://localhost:{cfg.Port}/{cfg.HealthEndpoint.TrimStart('/')}"],
                 Interval = "10s",
                 Timeout = "5s",
                 Retries = 5
@@ -137,6 +131,24 @@ internal sealed class EcsService : IService
         }
 
         return null;
+    }
+
+    /// <summary>Hashes every config field that shapes the container (not the
+    /// image), so a config edit is detectable on the running container via the
+    /// spec-hash label. Dictionary entries are sorted — env order is incidental.</summary>
+    internal string ComputeSpecHash()
+    {
+        var canonical = string.Join('\n',
+            cfg.Name,
+            cfg.Port.ToString(),
+            cfg.HealthEndpoint,
+            string.Join(',', cfg.Volumes),
+            string.Join(',', cfg.Env.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => $"{kv.Key}={kv.Value}")));
+
+        var hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexStringLower(hash)[..16];
     }
 
     private static VolumeMount? ParseVolume(string raw)

@@ -146,4 +146,54 @@ public class DatastoreServiceTests
         var svc = new DatastoreService(cfg, ".", "test", _docker.Object);
         Assert.IsAssignableFrom<IEnvContributor>(svc);
     }
+
+    [Fact]
+    public async Task StartAsync_HealthcheckTest_UsesDockerCmdDirective()
+    {
+        var cfg = new Datastore { Name = "db", Type = "aurora-mysql", Version = "8.0" };
+        var svc = new DatastoreService(cfg, ".", "test", _docker.Object);
+
+        ContainerSpec? captured = null;
+        _docker.Setup(d => d.ListContainersAsync(
+                It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        _docker.Setup(d => d.ImageExistsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        _docker.Setup(d => d.CreateContainerAsync(It.IsAny<ContainerSpec>(), It.IsAny<CancellationToken>()))
+            .Callback<ContainerSpec, CancellationToken>((s, _) => captured = s)
+            .ReturnsAsync("id");
+
+        await svc.StartAsync(CancellationToken.None);
+
+        Assert.NotNull(captured?.Healthcheck);
+        // Without the CMD directive Docker silently drops the healthcheck.
+        Assert.Equal("CMD", captured!.Healthcheck!.Test[0]);
+    }
+
+    [Theory]
+    [InlineData(null, false)]        // Docker "health: starting" window — not ready yet
+    [InlineData("starting", false)]
+    [InlineData("unhealthy", false)]
+    [InlineData("healthy", true)]
+    public async Task Healthcheck_RequiresPositiveVerdict_WhenEngineHasProbe(
+        string? health, bool expectHealthy)
+    {
+        var cfg = new Datastore { Name = "db", Type = "aurora-mysql", Version = "8.0" };
+        var svc = new DatastoreService(cfg, ".", "test", _docker.Object);
+
+        _docker.Setup(d => d.ListContainersAsync(
+                It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new ContainerInfo
+                {
+                    Id = "x",
+                    Name = "localdev-test-db",
+                    State = "running",
+                    Health = health
+                }
+            ]);
+
+        var err = await svc.HealthcheckAsync(CancellationToken.None);
+        Assert.Equal(expectHealthy, err is null);
+    }
 }

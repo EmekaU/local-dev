@@ -40,34 +40,41 @@ try
         default:
             AnsiConsole.MarkupLine($"[red]Unknown command: {command}[/]");
             PrintUsage();
+            Environment.ExitCode = 1;
             break;
     }
 }
 catch (OperationCanceledException)
 {
     AnsiConsole.MarkupLine("[yellow]Cancelled.[/]");
+    Environment.ExitCode = 130;
 }
 catch (ConfigNotFoundException)
 {
     AnsiConsole.MarkupLine(
         "[red]No .localdev/config.yaml found.[/] Run [bold]localdev init[/] to scaffold one.");
+    Environment.ExitCode = 1;
 }
 catch (ConfigException ex)
 {
     AnsiConsole.MarkupLine($"[red]Config error: {Markup.Escape(ex.Message)}[/]");
+    Environment.ExitCode = 1;
 }
 catch (DockerConnectionException ex)
 {
     AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+    Environment.ExitCode = 1;
 }
 catch (LocaldevException ex)
 {
     AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+    Environment.ExitCode = 1;
 }
 catch (Exception ex)
 {
     AnsiConsole.MarkupLine("[red]This is a bug. Please report it with the stack trace below.[/]");
     AnsiConsole.WriteException(ex, ExceptionFormats.ShortenEverything);
+    Environment.ExitCode = 1;
 }
 
 return;
@@ -345,9 +352,9 @@ async Task InitAsync(string[] args, CancellationToken ct)
         "[bold]Project name[/] (lowercase, alphanumeric, hyphens):", "my-project");
 
     if (string.IsNullOrWhiteSpace(projectName) ||
-        !System.Text.RegularExpressions.Regex.IsMatch(projectName, @"^[a-z](?:[a-z0-9-]{0,12}[a-z0-9])?$"))
+        !System.Text.RegularExpressions.Regex.IsMatch(projectName, @"^[a-z](?:[a-z0-9-]{0,16}[a-z0-9])?$"))
     {
-        AnsiConsole.MarkupLine("[red]Invalid project name. Must match: lowercase alphanumeric, up to 14 chars.[/]");
+        AnsiConsole.MarkupLine("[red]Invalid project name. Must match: lowercase alphanumeric, up to 18 chars.[/]");
         return;
     }
 
@@ -614,9 +621,13 @@ void PrintStatus(State state)
 
     foreach (var svc in state.Services)
     {
-        var status = svc.Running
-            ? (svc.Healthy ? "[green]running[/]" : "[yellow]running (unhealthy)[/]")
-            : "[grey]stopped[/]";
+        var status = svc.Running switch
+        {
+            false => "[grey]stopped[/]",
+            true when svc.Healthy == true => "[green]running[/]",
+            true when svc.Healthy == false => "[yellow]running (unhealthy)[/]",
+            _ => "[green]running[/]"  // no healthcheck configured
+        };
 
         var port = svc.HostPort?.ToString() ?? "-";
         table.AddRow(svc.Name, svc.Type, status, port);

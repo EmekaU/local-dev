@@ -8,8 +8,13 @@ public static partial class ConfigValidator
 {
     private static readonly Regex NameRegex = GetNameRegex();
 
+    // Must stay in step with DatastoreService.EngineMap (Infrastructure) —
+    // every type listed here has a concrete engine mapping there.
     private static readonly HashSet<string> SupportedDatastoreTypes =
-        ["aurora-mysql", "aurora-postgres", "rds-mysql", "rds-postgres", "rds-mariadb"];
+    [
+        "aurora-mysql", "aurora-postgres", "rds-mysql", "rds-postgres", "rds-mariadb",
+        "documentdb", "elasticache-redis", "elasticache-memcached", "keyspaces"
+    ];
 
     private static readonly HashSet<string> SupportedLambdaEventTypes =
         ["api", "s3", "sqs", "sns"];
@@ -81,6 +86,18 @@ public static partial class ConfigValidator
             ValidateEnv($"ecs component \"{c.Name}\"", c.Env, errors);
             ValidateDependsOn($"ecs component \"{c.Name}\"", c.DependsOn, names, errors);
         }
+
+        // Host ports are pinned to container ports, so two components sharing a
+        // port would race for the same localhost binding.
+        var portClashes = components
+            .Where(c => c.Port > 0)
+            .GroupBy(c => c.Port)
+            .Where(g => g.Count() > 1);
+        foreach (var clash in portClashes)
+            errors.Add(
+                $"port {clash.Key} is declared by multiple ecs components " +
+                $"({string.Join(", ", clash.Select(c => c.Name))}); ports are " +
+                "published on localhost as-is, so each must be unique");
     }
 
     private static void ValidateEnv(string context, Dictionary<string, string> env, List<string> errors)

@@ -10,7 +10,9 @@ public sealed class HealthChecker
     private readonly ILogger _logger;
     private readonly int _timeoutSeconds;
 
-    public HealthChecker(ILogger? logger = null, int timeoutSeconds = 60)
+    // 180s default: a datastore's first run initializes its data directory,
+    // which alone can take a minute or two before the first probe can pass.
+    public HealthChecker(ILogger? logger = null, int timeoutSeconds = 180)
     {
         _logger = logger ?? NullLogger.Instance;
         _timeoutSeconds = timeoutSeconds;
@@ -37,8 +39,10 @@ public sealed class HealthChecker
             }
 
             if (i == _timeoutSeconds - 1)
-                throw new InvalidOperationException(
-                    $"{svc.Name} did not become healthy within {_timeoutSeconds}s: {err.Message}");
+                throw new LocaldevException(
+                    $"{svc.Name} did not become healthy within {_timeoutSeconds}s: {err.Message}. " +
+                    $"If this is a database's first run, initialization can take a while — " +
+                    $"check `docker logs` for the container, then re-run `localdev up` to resume.");
 
             await Task.Delay(1000, ct);
         }

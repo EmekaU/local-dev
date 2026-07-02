@@ -31,11 +31,14 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
         ["keyspaces"] = "cassandra"
     };
 
+    // Health probes go over TCP (127.0.0.1, never the unix socket): mysql and
+    // postgres run a socket-only temporary server during first-run init, so a
+    // socket probe reports "ready" long before the real server exists.
     private static readonly Dictionary<string, (string user, string db, int port, string[] healthCmd)> EngineDefaults = new()
     {
-        ["mysql"] = ("root", "localdev", 3306, ["mysqladmin", "ping", "-h", "localhost"]),
-        ["postgres"] = ("postgres", "localdev", 5432, ["pg_isready", "-U", "postgres"]),
-        ["mariadb"] = ("root", "localdev", 3306, ["mariadb-admin", "ping", "-h", "localhost"]),
+        ["mysql"] = ("root", "localdev", 3306, ["mysqladmin", "ping", "-h", "127.0.0.1"]),
+        ["postgres"] = ("postgres", "localdev", 5432, ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]),
+        ["mariadb"] = ("root", "localdev", 3306, ["mariadb-admin", "ping", "-h", "127.0.0.1"]),
         ["mongo"] = ("root", "localdev", 27017, ["mongosh", "--eval", "db.runCommand('ping')"]),
         ["redis"] = ("default", "0", 6379, ["redis-cli", "ping"]),
         ["memcached"] = ("root", "", 11211, []),
@@ -101,10 +104,16 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
             Healthcheck = defaults.healthCmd.Length > 0
                 ? new ContainerHealthcheck
                 {
-                    Test = [.. defaults.healthCmd],
+                    // Docker requires the directive prefix; without it the
+                    // healthcheck is silently discarded and the container
+                    // never reports a health status.
+                    Test = ["CMD", .. defaults.healthCmd],
                     Interval = "5s",
                     Timeout = "3s",
-                    Retries = 10
+                    // Generous: first-run init (mysql builds its data dir) can
+                    // take well over a minute, and consecutive probe failures
+                    // during init must not tip the container into "unhealthy".
+                    Retries = 30
                 }
                 : null,
             Labels = new Dictionary<string, string>
@@ -144,9 +153,17 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
                 return new InvalidOperationException($"Datastore {_cfg.Name} not found");
             if (container.State != "running")
                 return new InvalidOperationException($"Datastore {_cfg.Name} is {container.State}");
-            return container.Health == "unhealthy"
-                ? new InvalidOperationException($"Datastore {_cfg.Name} is unhealthy")
-                : null;
+
+            // When the engine has a healthcheck, require a positive verdict:
+            // Docker reports no health at all during the "starting" window,
+            // which must not count as healthy.
+            var hasHealthcheck = EngineDefaults
+                .GetValueOrDefault(_engineImage.Split(':')[0]).healthCmd is { Length: > 0 };
+            if (hasHealthcheck && container.Health != "healthy")
+                return new InvalidOperationException(
+                    $"Datastore {_cfg.Name} is {container.Health ?? "starting"}");
+
+            return null;
         }
         catch (Exception ex) { return ex; }
     }
@@ -186,16 +203,45 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
         };
     }
 
-    private async Task WaitForHealthy(CancellationToken ct)
+    /// <summary>Polls the database with a real client query over TCP until it
+    /// answers. TCP is deliberate: mysql/postgres first-run init serves a
+    /// socket-only temporary server, so only a network connection proves the
+    /// final server is up.</summary>
+    private async Task WaitForReady(string engine, CancellationToken ct)
     {
-        for (var i = 0; i < 60; i++)
+        var probe = engine switch
         {
-            var err = await HealthcheckAsync(ct);
-            if (err is null) return;
+            "mysql" or "mariadb" => new[]
+            {
+                "sh", "-c",
+                $"mysql -h 127.0.0.1 -u root -p{_password} {GetDatabaseName(engine)} -e 'SELECT 1'"
+            },
+            "postgres" => new[]
+            {
+                "sh", "-c",
+                $"PGPASSWORD={_password} psql -h 127.0.0.1 -U postgres -d {GetDatabaseName(engine)} -c 'SELECT 1'"
+            },
+            _ => null
+        };
+        if (probe is null) return;
+
+        for (var i = 0; i < 120; i++)
+        {
+            try
+            {
+                if (await _docker.ExecAsync(ContainerName, probe, ct) == 0) return;
+            }
+            catch when (!ct.IsCancellationRequested)
+            {
+                // Exec can fail outright while the container is mid-init.
+            }
             await Task.Delay(1000, ct);
         }
-        throw new InvalidOperationException(
-            $"Datastore {_cfg.Name} did not become healthy within 60s");
+
+        throw new LocaldevException(
+            $"Datastore {_cfg.Name} did not become ready within 120s. " +
+            $"First-run initialization can take a couple of minutes — check " +
+            $"`docker logs {ContainerName}` and re-run `localdev up` to resume.");
     }
 
     private async Task ApplySchema(string engine, CancellationToken ct)
@@ -207,20 +253,17 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
             return;
         }
 
-        _logger?.LogInformation("Applying schema {Path} to {Name}...",
-            _cfg.Schema, _cfg.Name);
-
         var cmd = engine switch
         {
             "mysql" or "mariadb" => new[]
             {
                 "sh", "-c",
-                $"mysql -u root -p{_password} {GetDatabaseName(engine)} < /tmp/schema.sql"
+                $"mysql -h 127.0.0.1 -u root -p{_password} {GetDatabaseName(engine)} < /tmp/schema.sql"
             },
             "postgres" => new[]
             {
                 "sh", "-c",
-                $"PGPASSWORD={_password} psql -U postgres -d {GetDatabaseName(engine)} -f /tmp/schema.sql"
+                $"PGPASSWORD={_password} psql -h 127.0.0.1 -U postgres -d {GetDatabaseName(engine)} -f /tmp/schema.sql"
             },
             _ => null
         };
@@ -233,17 +276,23 @@ internal sealed class DatastoreService : IService, IEnvContributor, IHostEnvCont
             return;
         }
 
+        await WaitForReady(engine, ct);
+
+        _logger?.LogInformation("Applying schema {Path} to {Name}...",
+            _cfg.Schema, _cfg.Name);
+
         await _docker.CopyFileToContainerAsync(
             ContainerName, schemaPath, "/tmp", ct);
 
         var exitCode = await _docker.ExecAsync(ContainerName, cmd, ct);
 
-        if (exitCode == 0)
-            _logger?.LogInformation("Schema applied successfully to {Name}", _cfg.Name);
-        else
-            _logger?.LogWarning(
-                "Schema application to {Name} exited with code {ExitCode}",
-                _cfg.Name, exitCode);
+        if (exitCode != 0)
+            throw new LocaldevException(
+                $"Schema {_cfg.Schema} failed against {_cfg.Name} (exit {exitCode}). " +
+                $"Check the SQL for errors; the file must be re-runnable " +
+                $"(e.g. CREATE TABLE IF NOT EXISTS) since it is applied on every fresh start.");
+
+        _logger?.LogInformation("Schema applied successfully to {Name}", _cfg.Name);
     }
 
     private static string GetDatabaseName(string engine)

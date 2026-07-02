@@ -117,6 +117,39 @@ public class ConfigValidatorTests
     }
 
     [Fact]
+    public void Validate_ECS_DuplicatePort_ReturnsError()
+    {
+        var input = """
+            project: foo
+            ecs:
+              - name: api
+                dockerfile: ./Dockerfile
+                port: 8080
+              - name: admin
+                dockerfile: ./Dockerfile
+                port: 8080
+            """;
+        var errors = ConfigValidator.Validate(Parse(input));
+        Assert.Contains(errors, e =>
+            e.Contains("port 8080") && e.Contains("api") && e.Contains("admin"));
+    }
+
+    [Fact]
+    public void Validate_ECS_PortZero_NotTreatedAsClash()
+    {
+        var input = """
+            project: foo
+            ecs:
+              - name: worker-a
+                dockerfile: ./Dockerfile
+              - name: worker-b
+                dockerfile: ./Dockerfile
+            """;
+        var errors = ConfigValidator.Validate(Parse(input));
+        Assert.Empty(errors);
+    }
+
+    [Fact]
     public void Validate_ECS_DependsOnUnknown_ReturnsError()
     {
         var input = """
@@ -337,6 +370,29 @@ public class ConfigValidatorTests
             """;
         var errors = ConfigValidator.Validate(Parse(input));
         Assert.Contains(errors, e => e.Contains("unsupported type"));
+    }
+
+    [Theory]
+    [InlineData("aurora-mysql")]
+    [InlineData("aurora-postgres")]
+    [InlineData("rds-mysql")]
+    [InlineData("rds-postgres")]
+    [InlineData("rds-mariadb")]
+    [InlineData("documentdb")]
+    [InlineData("elasticache-redis")]
+    [InlineData("elasticache-memcached")]
+    [InlineData("keyspaces")]
+    public void Validate_Datastore_EveryMappedType_Accepted(string type)
+    {
+        var input = $"""
+            project: foo
+            datastores:
+              - type: {type}
+                version: "1.0"
+                name: db
+            """;
+        var errors = ConfigValidator.Validate(Parse(input));
+        Assert.DoesNotContain(errors, e => e.Contains("unsupported type"));
     }
 
     [Fact]

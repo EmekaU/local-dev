@@ -265,6 +265,21 @@ public class DockerClientTests
     }
 
     [Fact]
+    public void ToContainerInfo_StartingHealth_MapsToStarting()
+    {
+        var response = new ContainerListResponse
+        {
+            ID = "x",
+            Names = ["/warming-up"],
+            State = "running",
+            Status = "Up 3 seconds (health: starting)"
+        };
+
+        var info = DockerClient.ToContainerInfo(response);
+        Assert.Equal("starting", info.Health);
+    }
+
+    [Fact]
     public void ToContainerInfo_NoHealthInStatus()
     {
         var response = new ContainerListResponse
@@ -277,6 +292,52 @@ public class DockerClientTests
 
         var info = DockerClient.ToContainerInfo(response);
         Assert.Null(info.Health);
+    }
+
+    [Fact]
+    public void ToContainerInfo_UnpublishedExposedPort_Excluded()
+    {
+        // mysql:8.0 exposes 33060 without publishing it — PublicPort comes
+        // back 0 and must not shadow the real published port.
+        var response = new ContainerListResponse
+        {
+            ID = "x",
+            Names = ["/db"],
+            State = "running",
+            Status = "Up",
+            Ports =
+            [
+                new Port { PrivatePort = 33060, PublicPort = 0 },
+                new Port { PrivatePort = 3306, PublicPort = 32808 }
+            ]
+        };
+
+        var info = DockerClient.ToContainerInfo(response);
+
+        var port = Assert.Single(info.Ports!);
+        Assert.Equal(3306, port.Key);
+        Assert.Equal(32808, port.Value);
+    }
+
+    [Fact]
+    public void ToContainerInfo_Ipv4AndIpv6Entries_Deduplicated()
+    {
+        var response = new ContainerListResponse
+        {
+            ID = "x",
+            Names = ["/api"],
+            State = "running",
+            Status = "Up",
+            Ports =
+            [
+                new Port { PrivatePort = 8080, PublicPort = 32810, IP = "0.0.0.0" },
+                new Port { PrivatePort = 8080, PublicPort = 32810, IP = "::" }
+            ]
+        };
+
+        var info = DockerClient.ToContainerInfo(response);
+
+        Assert.Equal(32810, Assert.Single(info.Ports!).Value);
     }
 
     [Fact]

@@ -47,15 +47,19 @@ public class Orchestrator
 
         var services = Translator.Services(config, projectRoot, _docker, _provider.Functions, _logger);
         var resources = Translator.Resources(config, _provider.Buckets, _provider.Queues, _provider.Topics);
-        var resourcesToCreate = await ResourcesToCreate(config.Project, resources, ct);
 
-        if (services.Count == 0 && resourcesToCreate.Count == 0)
+        // Everything reconciles itself on up: build-backed services rebuild and
+        // recreate only when their image changed, datastores no-op when already
+        // running, and resource creation is idempotent (create-if-missing). All
+        // of them go through the plan each time — pre-diffing resources would
+        // also drop graph nodes that services declare in depends_on.
+        if (services.Count == 0 && resources.Count == 0)
         {
-            _logger.LogInformation("Project {Project} is already up", config.Project);
+            _logger.LogInformation("Project {Project} has nothing to start", config.Project);
             return;
         }
 
-        await ApplyPlan(services, resourcesToCreate, progress, ct);
+        await ApplyPlan(services, resources, progress, ct);
         await _health.WaitAllAsync(services, ct);
         Report(progress, "Health", "All services healthy", OrchestratorStepStatus.Done);
 
@@ -80,12 +84,14 @@ public class Orchestrator
                 [Labels.Project] = project
             }, ct: ct);
 
-        foreach (var c in containers)
-            await TryOrLog(async () =>
+        // Containers are independent at teardown — stop and remove them all
+        // concurrently; each is individually best-effort.
+        await Task.WhenAll(containers.Select(c =>
+            TryOrLog(async () =>
             {
                 await _docker.StopContainerAsync(c.Name, ct);
                 await _docker.RemoveContainerAsync(c.Name, ct);
-            }, $"container {c.Name}");
+            }, $"container {c.Name}")));
 
         // TODO(lambda): this tears down containers and S3/SQS/SNS by prefix, but
         // not Lambda functions — they live inside LocalStack (not as containers)
@@ -151,15 +157,6 @@ public class Orchestrator
         await _docker.EnsureNetworkAsync(network,
             Labels.ProjectLabels(config.Project, "0.0.0"), ct);
         Report(progress, "Network", network, OrchestratorStepStatus.Done);
-    }
-
-    private async Task<List<IResource>> ResourcesToCreate(
-        string project, IReadOnlyList<IResource> resources, CancellationToken ct)
-    {
-        var observed = await _observer.ObserveAsync(project, ct);
-        var existing = new HashSet<string>(
-            observed.Resources.Where(r => r.Exists).Select(r => r.Name));
-        return resources.Where(r => !existing.Contains(r.Name)).ToList();
     }
 
     private async Task DeleteProjectResources(string project, CancellationToken ct)

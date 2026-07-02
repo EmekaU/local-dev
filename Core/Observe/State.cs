@@ -14,7 +14,9 @@ public sealed record ServiceState
     public required string Name { get; init; }
     public required string Type { get; init; }
     public bool Running { get; init; }
-    public bool Healthy { get; init; }
+    /// <summary>True when the container's healthcheck reports healthy, false
+    /// when unhealthy, null when the container has no healthcheck configured.</summary>
+    public bool? Healthy { get; init; }
     public int? HostPort { get; init; }
 }
 

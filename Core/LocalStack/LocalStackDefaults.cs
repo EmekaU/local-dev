@@ -19,4 +19,11 @@ public static class LocalStackDefaults
 
     /// <summary>Edge port LocalStack exposes for all AWS services.</summary>
     public const int DefaultPort = 4566;
+
+    /// <summary>Endpoint as seen from the host machine.</summary>
+    public const string HostEndpoint = "http://localhost:4566";
+
+    /// <summary>Endpoint as seen from inside a project container, via the
+    /// shared network alias.</summary>
+    public const string ContainerEndpoint = "http://localstack:4566";
 }

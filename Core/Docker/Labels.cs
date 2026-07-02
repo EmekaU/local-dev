@@ -11,6 +11,11 @@ public static class Labels
     public const string ComponentType = "localdev.component.type";
     public const string Version = "localdev.version";
 
+    /// <summary>Hash of the config-derived container spec, stamped at create
+    /// time so a later up can detect that the config changed (port, env, …)
+    /// even when the image did not.</summary>
+    public const string SpecHash = "localdev.spec-hash";
+
     public const string ManagedByValue = "localdev";
 
     /// <summary>Standard labels applied to every artifact in a project.</summary>

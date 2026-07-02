@@ -16,11 +16,11 @@ internal sealed class LocalStackInspector(AwsClients aws) : ILocalStackInspector
         string project, CancellationToken ct = default)
     {
         var prefix = Naming.ResourcePrefix(project);
-        var resources = new List<ResourceState>();
-        resources.AddRange(await ListBucketsAsync(prefix, ct));
-        resources.AddRange(await ListQueuesAsync(prefix, ct));
-        resources.AddRange(await ListTopicsAsync(prefix, ct));
-        return resources;
+        var lists = await Task.WhenAll(
+            ListBucketsAsync(prefix, ct),
+            ListQueuesAsync(prefix, ct),
+            ListTopicsAsync(prefix, ct));
+        return lists.SelectMany(l => l).ToList();
     }
 
     private async Task<IEnumerable<ResourceState>> ListBucketsAsync(string prefix, CancellationToken ct)

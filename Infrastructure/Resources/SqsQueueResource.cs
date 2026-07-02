@@ -34,7 +34,7 @@ internal sealed class SqsQueueResource : IResource, IEnvContributor
         if (string.IsNullOrEmpty(_cfg.ParamName))
             return new Dictionary<string, string>();
 
-        var endpoint = $"http://localhost:4566/000000000000/{PhysicalName}";
-        return new Dictionary<string, string> { [_cfg.ParamName] = endpoint };
+        var url = $"{LocalStackDefaults.HostEndpoint}/000000000000/{PhysicalName}";
+        return new Dictionary<string, string> { [_cfg.ParamName] = url };
     }
 }

@@ -122,6 +122,29 @@ public class ObserverTests
     }
 
     [Fact]
+    public async Task ObserveAsync_EmptyPortsDictionary_NullHostPort()
+    {
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new ContainerInfo
+                {
+                    Id = "x", Name = "worker", State = "running",
+                    Ports = new Dictionary<int, int>(),
+                    Labels = new Dictionary<string, string>
+                    {
+                        [Labels.Component] = "worker",
+                        [Labels.ComponentType] = "ecs"
+                    }
+                }
+            ]);
+
+        var observer = new Observer(_docker.Object, _inspector.Object);
+        var state = await observer.ObserveAsync("p");
+
+        Assert.Null(state.Services[0].HostPort);
+    }
+
+    [Fact]
     public async Task ObserveAsync_NoExposedPort_NullHostPort()
     {
         _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -148,7 +171,7 @@ public class ObserverTests
     {
         Dictionary<string, string>? captured = null;
         _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .Callback<Dictionary<string, string>?, string?, CancellationToken>((f, _, _) => captured = f)
+            .Callback<Dictionary<string, string>?, string?, CancellationToken>((f, _, _) => captured ??= f)
             .ReturnsAsync([]);
 
         var observer = new Observer(_docker.Object, _inspector.Object);
@@ -157,5 +180,41 @@ public class ObserverTests
         Assert.NotNull(captured);
         Assert.Equal(Labels.ManagedByValue, captured![Labels.ManagedBy]);
         Assert.Equal("project-a", captured[Labels.Project]);
+    }
+
+    [Fact]
+    public async Task ObserveAsync_LocalStackNotRunning_SkipsResourceQuery()
+    {
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        var observer = new Observer(_docker.Object, _inspector.Object);
+        var state = await observer.ObserveAsync("p");
+
+        Assert.Empty(state.Resources);
+        _inspector.Verify(
+            i => i.ListResourcesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task ObserveAsync_LocalStackRunning_QueriesResources()
+    {
+        _docker.Setup(d => d.ListContainersAsync(It.IsAny<Dictionary<string, string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new ContainerInfo
+                {
+                    Id = "ls", Name = LocalStackDefaults.ContainerName, State = "running"
+                }
+            ]);
+        _inspector
+            .Setup(i => i.ListResourcesAsync("p", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new ResourceState { Name = "uploads", Type = "s3", Exists = true }]);
+
+        var observer = new Observer(_docker.Object, _inspector.Object);
+        var state = await observer.ObserveAsync("p");
+
+        var res = Assert.Single(state.Resources);
+        Assert.Equal("uploads", res.Name);
     }
 }

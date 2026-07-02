@@ -66,8 +66,8 @@ config.yaml ──► Translate ──► [Services] + [Resources]
 - **Apply** executes the plan against Docker and LocalStack (§6).
 - **Observe** reconstructs the resulting state purely from Docker labels (§9).
 
-The same three stages back both `up` and `down` — `down` is just the plan run
-in reverse with start steps rewritten as stop steps.
+This pipeline backs `up`. Teardown does not need a plan: `down` works directly
+from live state, removing everything that carries the project's labels (§6.2).
 
 ---
 
@@ -207,18 +207,23 @@ generic `{engine}://` URL otherwise.
    managed.
 3. **Start shared LocalStack** (refcounted — §10). Idempotent across CLI runs.
 4. **Translate** config to services + resources.
-5. **Reconcile.** Every service goes through the plan each run — its
-   `StartAsync` is a reconcile that rebuilds the image (a cache hit when
-   unchanged) and recreates the container only when the image changed or it is
-   not running; datastores no-op when already running. Only **resources** are
-   diffed against LocalStack, to skip ones that already exist.
+5. **Reconcile.** Everything goes through the plan each run. An ECS service's
+   `StartAsync` rebuilds the image (a cache hit when unchanged) and recreates
+   the container only when the image changed, the config-derived spec changed
+   (detected via the spec-hash label — §7.2), or it is not running. Datastores
+   no-op when already running (never recreated implicitly — that would drop
+   data). Resource creation is idempotent (create-if-missing), so resources are
+   not pre-diffed — they must stay in the plan anyway because services declare
+   them in `depends_on`.
 6. **Build the plan** (`PlanBuilder.BuildUp`) — a topological sort (Kahn's
    algorithm) producing **layers**: layer 0 has everything with no
    dependencies, each later layer depends only on earlier ones. Cycles and
    references to unknown components are detected and reported.
 7. **Execute** (`Executor.ExecuteAsync`) — layers run **sequentially**, steps
    **within a layer run concurrently** (`Task.WhenAll`).
-8. **Wait for health** — poll each service's `HealthcheckAsync` (up to 60s).
+8. **Wait for health** — poll each service's `HealthcheckAsync` (up to 180s;
+   a datastore's first run initializes its data directory, which alone can
+   take a minute or two).
 9. **Observe final state once** — this yields the dynamically-assigned host
    ports needed for env generation.
 10. **Generate env files** from that state (§8).
@@ -265,9 +270,16 @@ own artifacts without an external registry.
 - Project network: `localdev-<project>`
 - Shared network: `localdev-shared`
 - Volume: `localdev-<project>-<volume>`
+- LocalStack resource (bucket/queue/topic): `localdev-<project>-<name>`
 
-Project names are validated at `init` to `^[a-z](?:[a-z0-9-]{0,12}[a-z0-9])?$`
-(lowercase, ≤14 chars) to keep generated names DNS-safe.
+The resource prefix is what scopes the shared LocalStack instance: it prevents
+cross-project name collisions, lets `down` delete a project's resources without
+the config, and lets the inspector attribute resources to a project (§9). The
+application never sees it — `param_name` env values carry the physical name.
+
+Project and component names are validated to
+`^[a-z](?:[a-z0-9-]{0,16}[a-z0-9])?$` (lowercase, ≤18 chars) to keep generated
+names DNS-safe (S3 bucket names must be).
 
 ### 7.2 Labels (`Core/Docker/Labels.cs`)
 
@@ -278,6 +290,9 @@ Every artifact carries:
 - `localdev.component = <name>`
 - `localdev.component.type = ecs | datastore | lambda | localstack`
 - `localdev.version`
+- `localdev.spec-hash` (ECS) — hash of the config-derived container spec,
+  stamped at create time so a later `up` detects config drift (port, env,
+  volumes, healthcheck) even when the image is unchanged.
 
 These labels are the **system of record** for observation (§9). `clean` finds
 everything to remove by the `managed-by` label; `ps --all` enumerates projects
@@ -285,11 +300,18 @@ by reading the `project` label off every managed container.
 
 ### 7.3 Ports
 
-Service container ports are published on a **dynamic host port** (`0` =
-auto-assign) to avoid collisions between projects or multiple datastores. The
-assigned port is only known *after* the container starts, which is why env
-generation happens after the final observe (§6.1 step 9). The container port
-(`ContainerSpec.Ports` maps container→host) is the engine's standard port.
+Two policies, by service kind:
+
+- **ECS services pin host = container port.** `port: 8080` in config means
+  `localhost:8080`, stable across recreates — the entry point a developer
+  types into a browser or frontend config should never move. Intra-project
+  duplicates are rejected at validation; a port already held elsewhere fails
+  container start with a teaching error.
+- **Datastores publish on a dynamic host port** (`0` = auto-assign) — every
+  mysql project would otherwise fight over host 3306. The assigned port is
+  only known *after* the container starts, which is why env generation
+  happens after the final observe (§6.1 step 9), and it reaches the app via
+  the generated `.env`.
 
 ### 7.4 Networks & DNS aliases
 
@@ -326,8 +348,9 @@ files are produced:
 
 - `Generate(contributors)` builds the **container view**: datastores use their
   in-container contribution (alias + container port). This becomes the source
-  for `.env.container` (`WriteContainerEnvAsync` rewrites the LocalStack
-  endpoint to the `localstack` alias).
+  for `.env.container` — `WriteContainerEnvAsync` rewrites the host LocalStack
+  endpoint to the `localstack` alias in **every value** (endpoint variables,
+  SQS queue URLs, anything future), not just known keys.
 - `GenerateHostEnv(contributors, hostPorts)` builds the **host view**: any
   contributor that is both an `IService` and an `IHostEnvContributor` and has a
   known host port is remapped to `localhost:<port>` (with its connection string
@@ -340,8 +363,10 @@ is `internal`: the CLI/orchestrator cannot reference it, so the host-port
 remapping is expressed through a public Core interface (§3).
 
 Resources contribute their production-compatible `param_name` env var (e.g. an
-SQS queue exposes `<ParamName> = http://localhost:4566/000000000000/<queue>`),
-so application code reads the same variable names it uses in a deployed stack.
+SQS queue exposes
+`<ParamName> = http://localhost:4566/000000000000/localdev-<project>-<queue>`),
+so application code reads the same variable names it uses in a deployed stack —
+the project prefix lives only in the *value*.
 
 ---
 
@@ -358,8 +383,10 @@ the tool can never act on stale state.
 The `Resources` portion of observed state flows through `ILocalStackInspector`
 (`LocalStack/Inspection/LocalStackInspector.cs`), which queries LocalStack for
 the live S3 buckets, SQS queues, and SNS topics and scopes them to the project
-by their `localdev-<project>-` name prefix (§7.x), reporting each under its
-logical config name.
+by their `localdev-<project>-` name prefix (§7.1), reporting each under its
+logical config name. When the LocalStack container is not running, the observer
+skips the query entirely rather than letting the AWS SDK retry against a dead
+endpoint — this is what keeps `ps` fast on a quiet machine.
 
 ---
 
@@ -408,13 +435,14 @@ all real work lives in the libraries. Output is rendered with Spectre.Console.
 
 | Command | Purpose |
 |---------|---------|
-| `up` | Bring the project up (idempotent). |
-| `down` | Tear the project down. |
+| `up` | Bring the project up (idempotent reconcile). |
+| `down` | Tear the project down from live state. |
 | `ps` / `ps --all` / `ps -o json` | Status for this project / all projects / machine-readable. |
 | `recreate` | `down` then `up` — full reset. |
-| `doctor` | Environment health check: Docker reachability/version, config validity, `.dockerignore`, platform, LocalStack image. |
+| `doctor` | Environment health check: Docker reachability/version, config validity, `.localdev/.dockerignore`, LocalStack image. |
 | `clean` | Remove **all** localdev-managed containers, networks, and volumes. |
-| `init` | Scaffold `.localdev/config.yaml` and `.dockerignore`. |
+| `init` | Scaffold `.localdev/config.yaml` and `.localdev/.dockerignore`. |
+| `help [command]` | Man-style overview, or per-command synopsis/options. |
 
 Top-level exception handling maps domain exceptions
 (`ConfigNotFoundException`, `ConfigException`, `DockerConnectionException`,
@@ -459,13 +487,14 @@ own seam + module rather than swelling an existing one.
 Each production assembly has a sibling test project (`*.Tests`, xUnit + Moq):
 
 - **Core.Tests** — config parse/validate/discover, plan building (ordering,
-  cycles, down-plan rewriting), executor dispatch, observation mapping. Pure,
-  fast, no Docker.
+  cycles, unknown deps), executor dispatch, observation mapping. Pure, fast,
+  no Docker.
 - **Docker.Tests** — `DockerClient` mapping helpers (`ParseDuration`,
   `ToCreateParameters`, `ToContainerInfo`) including port bindings, volumes,
-  healthchecks, and network-alias wiring.
-- **Infrastructure.Tests** — datastore engine mapping, env generation (container
-  vs. host views, conflict detection, file writing), resource env contributions,
+  healthchecks, network-alias wiring, and `.dockerignore` pattern matching.
+- **Infrastructure.Tests** — datastore engine mapping and health semantics,
+  ECS reconcile (spec-hash + image-id), env generation (container vs. host
+  views, endpoint rewriting, conflict detection), resource env contributions,
   translation.
 - **LocalStack.Tests** — `AwsClients` client construction.
 

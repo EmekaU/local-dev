@@ -155,8 +155,24 @@ public sealed class DockerClient : IDockerClient, IDisposable
             }
         }
 
-        var started = await Raw.Containers.StartContainerAsync(container.ID,
-            new ContainerStartParameters(), cts.Token);
+        bool started;
+        try
+        {
+            started = await Raw.Containers.StartContainerAsync(container.ID,
+                new ContainerStartParameters(), cts.Token);
+        }
+        catch (DockerApiException ex) when (
+            ex.Message.Contains("port is already allocated") ||
+            ex.Message.Contains("address already in use"))
+        {
+            var ports = spec.Ports is { Count: > 0 }
+                ? string.Join(", ", spec.Ports.Values)
+                : "?";
+            throw new DockerConnectionException(
+                $"Failed to start '{spec.Name}': host port {ports} is already in use. " +
+                "Another process or project may hold it — stop the conflicting " +
+                "process, or change this component's `port:` in .localdev/config.yaml.", ex);
+        }
 
         if (!started)
             throw new InvalidOperationException(
@@ -509,9 +525,16 @@ public sealed class DockerClient : IDockerClient, IDisposable
             Name = c.Names.FirstOrDefault()?.TrimStart('/') ?? "",
             State = c.State,
             Health = c.Status.Contains("(unhealthy)") ? "unhealthy" :
-                     c.Status.Contains("(healthy)") ? "healthy" : null,
+                     c.Status.Contains("(healthy)") ? "healthy" :
+                     c.Status.Contains("(health: starting)") ? "starting" : null,
             ImageId = c.ImageID,
-            Ports = c.Ports?.ToDictionary(p => (int)p.PrivatePort, p => (int)p.PublicPort),
+            // Only published ports (PublicPort 0 = exposed but unpublished, e.g.
+            // mysql's 33060); grouped because Docker reports one entry per bound
+            // IP (IPv4 + IPv6) for the same private port.
+            Ports = c.Ports?
+                .Where(p => p.PublicPort != 0)
+                .GroupBy(p => (int)p.PrivatePort)
+                .ToDictionary(g => g.Key, g => (int)g.First().PublicPort),
             Labels = c.Labels?.ToDictionary(kv => kv.Key, kv => kv.Value)
         };
     }

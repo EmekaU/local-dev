@@ -1,3 +1,5 @@
+using Localdev.LocalStack;
+
 namespace Localdev.Env;
 
 /// <summary>Aggregates env contributions from all Services and Resources,
@@ -42,8 +44,8 @@ public static class EnvGenerator
             }
         }
 
-        env.TryAdd("LOCALSTACK_ENDPOINT", "http://localhost:4566");
-        env.TryAdd("AWS_ENDPOINT_URL", "http://localhost:4566");
+        env.TryAdd("LOCALSTACK_ENDPOINT", LocalStackDefaults.HostEndpoint);
+        env.TryAdd("AWS_ENDPOINT_URL", LocalStackDefaults.HostEndpoint);
         env.TryAdd("AWS_DEFAULT_REGION", "us-east-1");
         env.TryAdd("AWS_ACCESS_KEY_ID", "test");
         env.TryAdd("AWS_SECRET_ACCESS_KEY", "test");
@@ -63,19 +65,17 @@ public static class EnvGenerator
         await File.WriteAllTextAsync(path, content, ct);
     }
 
-    /// <summary>Generates and writes a container-internal .env file.
-    /// Uses container-local endpoints (e.g., http://localstack:4566).</summary>
+    /// <summary>Generates and writes a container-internal .env file. The
+    /// container view is the same environment seen from inside the project
+    /// network, so every value that references the host-side LocalStack
+    /// endpoint — the endpoint variables themselves, SQS queue URLs, anything
+    /// future — is rewritten to the network-alias endpoint.</summary>
     public static async Task WriteContainerEnvAsync(
-        string projectRoot, Dictionary<string, string> hostEnv,
+        string projectRoot, Dictionary<string, string> env,
         CancellationToken ct = default)
     {
-        var env = new Dictionary<string, string>(hostEnv)
-        {
-            ["LOCALSTACK_ENDPOINT"] = "http://localstack:4566",
-            ["AWS_ENDPOINT_URL"] = "http://localstack:4566"
-        };
-
-        var lines = env.Select(kv => $"{kv.Key}={kv.Value}");
+        var lines = env.Select(kv =>
+            $"{kv.Key}={kv.Value.Replace(LocalStackDefaults.HostEndpoint, LocalStackDefaults.ContainerEndpoint)}");
         var content = string.Join('\n', lines) + '\n';
         var path = Path.Combine(projectRoot, ".env.container");
         await File.WriteAllTextAsync(path, content, ct);

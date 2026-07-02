@@ -104,6 +104,30 @@ public class EnvGeneratorTests
     }
 
     [Fact]
+    public async Task WriteContainerEnv_RewritesEndpointEmbeddedInValues()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "localdev-env-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var env = new Dictionary<string, string>
+            {
+                ["TaskQueueUrl"] = "http://localhost:4566/000000000000/localdev-p-tasks",
+                ["UNRELATED"] = "localhost"
+            };
+            await EnvGenerator.WriteContainerEnvAsync(dir, env);
+
+            var content = await File.ReadAllTextAsync(Path.Combine(dir, ".env.container"));
+            Assert.Contains("TaskQueueUrl=http://localstack:4566/000000000000/localdev-p-tasks", content);
+            Assert.Contains("UNRELATED=localhost", content);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
     public void GenerateHostEnv_UsesHostPortForHostContributor()
     {
         var svc = new StubHostService("db");
