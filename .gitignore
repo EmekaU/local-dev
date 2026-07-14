@@ -14,3 +14,7 @@ Thumbs.db
 
 # NuGet
 *.nupkg
+
+# localdev-generated env files (rewritten on every `up`)
+.env
+.env.container
