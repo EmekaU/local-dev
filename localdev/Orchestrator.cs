@@ -93,12 +93,6 @@ public class Orchestrator
                 await _docker.RemoveContainerAsync(c.Name, ct);
             }, $"container {c.Name}")));
 
-        // TODO(lambda): this tears down containers and S3/SQS/SNS by prefix, but
-        // not Lambda functions — they live inside LocalStack (not as containers)
-        // and are not prefixed or listed by the inspector. When Lambda is
-        // productionized, prefix function names and delete the project's
-        // functions here too. The teardown logic currently sits unused in
-        // LambdaService.StopAsync (RemoveEventSources + DeleteFunction).
         await DeleteProjectResources(project, ct);
 
         await TryOrLog(() => _docker.RemoveNetworkAsync(Naming.Network(project), ct), "network");
@@ -170,6 +164,7 @@ public class Orchestrator
                 "s3" => _provider.Buckets.DeleteBucketAsync(physical, ct),
                 "sqs" => _provider.Queues.DeleteQueueAsync(physical, ct),
                 "sns" => _provider.Topics.DeleteTopicAsync(physical, ct),
+                "lambda" => _provider.Functions.RemoveFunctionAsync(physical, ct),
                 _ => Task.CompletedTask
             }, $"resource {r.Name}");
         }

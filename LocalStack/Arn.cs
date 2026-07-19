@@ -11,4 +11,5 @@ internal static class Arn
     public static string Topic(string name) => $"arn:aws:sns:{Region}:{Account}:{name}";
     public static string Queue(string name) => $"arn:aws:sqs:{Region}:{Account}:{name}";
     public static string Bucket(string name) => $"arn:aws:s3:::{name}";
+    public static string Function(string name) => $"arn:aws:lambda:{Region}:{Account}:function:{name}";
 }

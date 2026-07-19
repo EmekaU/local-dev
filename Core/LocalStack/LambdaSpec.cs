@@ -23,4 +23,15 @@ public sealed record LambdaSpec
     /// adds the LocalStack endpoint variables on top of these.</summary>
     public IReadOnlyDictionary<string, string> Environment { get; init; }
         = new Dictionary<string, string>();
+
+    /// <summary>Hash of everything that defines the function — image, handler,
+    /// limits, environment, triggers. The gateway stores it as a tag on the
+    /// function and replaces the function when a later registration carries a
+    /// different hash.</summary>
+    public string? SpecHash { get; init; }
 }
+
+/// <summary>Result of <see cref="IFunctionGateway.RegisterFunctionAsync"/>.
+/// <see cref="Created"/> is <see langword="true"/> when the function was created
+/// or replaced this call — the signal that event triggers need wiring.</summary>
+public sealed record FunctionRegistration(string FunctionArn, bool Created);

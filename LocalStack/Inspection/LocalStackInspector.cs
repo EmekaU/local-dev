@@ -1,3 +1,4 @@
+using Amazon.Lambda.Model;
 using Amazon.SimpleNotificationService.Model;
 using Amazon.SQS.Model;
 using Localdev.Docker;
@@ -19,8 +20,30 @@ internal sealed class LocalStackInspector(AwsClients aws) : ILocalStackInspector
         var lists = await Task.WhenAll(
             ListBucketsAsync(prefix, ct),
             ListQueuesAsync(prefix, ct),
-            ListTopicsAsync(prefix, ct));
+            ListTopicsAsync(prefix, ct),
+            ListFunctionsAsync(prefix, ct));
         return lists.SelectMany(l => l).ToList();
+    }
+
+    private async Task<IEnumerable<ResourceState>> ListFunctionsAsync(string prefix, CancellationToken ct)
+    {
+        try
+        {
+            var names = new List<string>();
+            string? marker = null;
+            do
+            {
+                var resp = await aws.Lambda.ListFunctionsAsync(
+                    new ListFunctionsRequest { Marker = marker }, ct);
+                names.AddRange((resp.Functions ?? []).Select(f => f.FunctionName));
+                marker = resp.NextMarker;
+            } while (marker is not null);
+            return ScopeToProject(names, prefix, "lambda");
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private async Task<IEnumerable<ResourceState>> ListBucketsAsync(string prefix, CancellationToken ct)

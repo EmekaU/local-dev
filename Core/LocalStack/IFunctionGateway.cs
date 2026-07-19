@@ -5,12 +5,15 @@ namespace Localdev.LocalStack;
 /// idempotent.</summary>
 public interface IFunctionGateway
 {
-    /// <summary>Registers a container-based function and returns its ARN, reusing
-    /// the existing function if one is already registered.</summary>
-    Task<string> RegisterFunctionAsync(LambdaSpec spec, CancellationToken ct = default);
+    /// <summary>Registers a container-based function and returns its ARN. When a
+    /// function with the same name already exists and its stored spec hash
+    /// matches <see cref="LambdaSpec.SpecHash"/>, the existing function is
+    /// reused; otherwise it is replaced.</summary>
+    Task<FunctionRegistration> RegisterFunctionAsync(LambdaSpec spec, CancellationToken ct = default);
 
-    /// <summary>Deletes the function, or does nothing if it is already gone.</summary>
-    Task DeleteFunctionAsync(string name, CancellationToken ct = default);
+    /// <summary>Removes the function together with every event source mapping and
+    /// subscription attached to it, or does nothing if it is already gone.</summary>
+    Task RemoveFunctionAsync(string name, CancellationToken ct = default);
 
     /// <summary>Determines whether a function with the given name is registered.</summary>
     Task<bool> FunctionExistsAsync(string name, CancellationToken ct = default);
@@ -26,10 +29,5 @@ public interface IFunctionGateway
 
     /// <summary>Subscribes the function to the topic and grants SNS invoke permission.</summary>
     Task WireSnsTriggerAsync(string functionName, string functionArn, string topic,
-        CancellationToken ct = default);
-
-    /// <summary>Removes every event source mapping and SNS subscription pointing at
-    /// the function.</summary>
-    Task RemoveEventSourcesAsync(string functionName, string functionArn,
         CancellationToken ct = default);
 }

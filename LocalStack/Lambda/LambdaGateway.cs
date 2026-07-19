@@ -22,20 +22,40 @@ internal sealed class LambdaGateway(
     IAmazonSimpleNotificationService sns,
     ILogger? logger = null) : IFunctionGateway
 {
-    public async Task<string> RegisterFunctionAsync(LambdaSpec spec, CancellationToken ct = default)
+    private const string SpecHashTag = "localdev.spec-hash";
+
+    public async Task<FunctionRegistration> RegisterFunctionAsync(
+        LambdaSpec spec, CancellationToken ct = default)
     {
         try
         {
             var existing = await lambda.GetFunctionAsync(
                 new GetFunctionRequest { FunctionName = spec.Name }, ct);
-            logger?.LogInformation(
-                "Lambda {Name} already registered: {Arn}",
-                spec.Name, existing.Configuration.FunctionArn);
-            return existing.Configuration.FunctionArn;
+
+            if (spec.SpecHash is not null &&
+                existing.Tags?.GetValueOrDefault(SpecHashTag) == spec.SpecHash)
+            {
+                logger?.LogInformation(
+                    "Lambda {Name} is up to date: {Arn}",
+                    spec.Name, existing.Configuration.FunctionArn);
+                return new FunctionRegistration(existing.Configuration.FunctionArn, Created: false);
+            }
+
+            logger?.LogInformation("Lambda {Name} changed; replacing...", spec.Name);
+            await RemoveEventSourcesAsync(spec.Name, existing.Configuration.FunctionArn, ct);
+            await DeleteFunctionAsync(spec.Name, ct);
         }
         catch (LambdaResourceNotFoundException)
         {
         }
+
+        var tags = new Dictionary<string, string>
+        {
+            ["localdev.managed-by"] = "localdev",
+            ["localdev.component"] = spec.Name
+        };
+        if (spec.SpecHash is not null)
+            tags[SpecHashTag] = spec.SpecHash;
 
         var createResp = await lambda.CreateFunctionAsync(
             new CreateFunctionRequest
@@ -47,19 +67,36 @@ internal sealed class LambdaGateway(
                 Timeout = spec.TimeoutSeconds > 0 ? spec.TimeoutSeconds : 30,
                 MemorySize = spec.MemoryMb > 0 ? spec.MemoryMb : 512,
                 Environment = BuildEnvironment(spec.Environment),
-                Tags = new Dictionary<string, string>
-                {
-                    ["localdev.managed-by"] = "localdev",
-                    ["localdev.component"] = spec.Name
-                }
+                Tags = tags
             }, ct);
 
         logger?.LogInformation(
             "Lambda {Name} registered: {Arn}", spec.Name, createResp.FunctionArn);
-        return createResp.FunctionArn;
+        return new FunctionRegistration(createResp.FunctionArn, Created: true);
     }
 
-    public async Task DeleteFunctionAsync(string name, CancellationToken ct = default)
+    public async Task RemoveFunctionAsync(string name, CancellationToken ct = default)
+    {
+        string arn;
+        try
+        {
+            var existing = await lambda.GetFunctionAsync(
+                new GetFunctionRequest { FunctionName = name }, ct);
+            arn = existing.Configuration.FunctionArn;
+        }
+        catch (LambdaResourceNotFoundException)
+        {
+            // The function may be gone while mappings linger; clean those up
+            // against the deterministic ARN.
+            await RemoveEventSourcesAsync(name, Arn.Function(name), ct);
+            return;
+        }
+
+        await RemoveEventSourcesAsync(name, arn, ct);
+        await DeleteFunctionAsync(name, ct);
+    }
+
+    private async Task DeleteFunctionAsync(string name, CancellationToken ct)
     {
         try
         {
@@ -181,7 +218,7 @@ internal sealed class LambdaGateway(
         }
     }
 
-    public async Task RemoveEventSourcesAsync(string functionName, string functionArn,
+    private async Task RemoveEventSourcesAsync(string functionName, string functionArn,
         CancellationToken ct = default)
     {
         try

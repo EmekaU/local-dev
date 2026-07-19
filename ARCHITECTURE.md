@@ -135,7 +135,7 @@ thing is a database, an ECS container, or a Lambda.
 | `IBucketGateway` | `Core/LocalStack/IBucketGateway.cs` | Object-store provisioning (S3): create/delete buckets. AWS-SDK-free. |
 | `IQueueGateway` | `Core/LocalStack/IQueueGateway.cs` | Message-queue provisioning (SQS): create/delete queues, optional DLQ. AWS-SDK-free. |
 | `ITopicGateway` | `Core/LocalStack/ITopicGateway.cs` | Pub/sub topic provisioning (SNS): create/delete topics. AWS-SDK-free. |
-| `IFunctionGateway` | `Core/LocalStack/IFunctionGateway.cs` | Container-based function provisioning (Lambda) plus S3/SQS/SNS trigger wiring. AWS-SDK-free. |
+| `IFunctionGateway` | `Core/LocalStack/IFunctionGateway.cs` | Container-based function provisioning (Lambda) plus S3/SQS/SNS trigger wiring; upsert registration and full removal. AWS-SDK-free. |
 | `ILocalStackInspector` | `Core/LocalStack/ILocalStackInspector.cs` | Read-only seam for the observer: "what resources actually exist in LocalStack?" Implemented once in the LocalStack assembly. |
 | `LocalStackDefaults` | `Core/LocalStack/LocalStackDefaults.cs` | Fixed coordinates of the shared LocalStack instance (container name, network, image, port). Domain facts, so Infrastructure services can attach to the shared network without depending on the LocalStack assembly. |
 
@@ -240,8 +240,9 @@ teardown. It:
 - **removes every container** carrying this project's label (query Docker by
   `managed-by` + `project`, stop + remove each),
 - **deletes the project's LocalStack resources by prefix** (`localdev-<project>-`,
-  enumerated via `ILocalStackInspector` and deleted through the resource
-  gateways),
+  enumerated via `ILocalStackInspector` and deleted through the resource and
+  function gateways — buckets, queues, topics, and Lambda functions together
+  with their event source mappings),
 - **removes the project network**, and
 - **decrements the LocalStack refcount** — LocalStack stops only when no project
   is left.
@@ -382,7 +383,7 @@ the tool can never act on stale state.
 
 The `Resources` portion of observed state flows through `ILocalStackInspector`
 (`LocalStack/Inspection/LocalStackInspector.cs`), which queries LocalStack for
-the live S3 buckets, SQS queues, and SNS topics and scopes them to the project
+the live S3 buckets, SQS queues, SNS topics, and Lambda functions and scopes them to the project
 by their `localdev-<project>-` name prefix (§7.1), reporting each under its
 logical config name. When the LocalStack container is not running, the observer
 skips the query entirely rather than letting the AWS SDK retry against a dead
@@ -417,10 +418,14 @@ Provisioning *inside* LocalStack is split into one module per capability seam �
 `LocalStackProvider`, the single composition entry point. All AWS SDK usage lives
 here. The clients are pre-configured by `AwsClients.ForLocalStack`
 (`LocalStack/AwsClients.cs`, `internal`) with path-style addressing, HTTP, and
-dummy credentials. Lambdas are registered as `PackageType.Image`, so LocalStack
-runs the built image on invocation; S3/SQS/SNS event sources are wired through
-`LambdaGateway`. Infrastructure's `*Resource` and `LambdaService` types are thin
-shells that delegate to their respective capability seam and contribute env vars.
+dummy credentials. Lambdas are registered as `PackageType.Image` under their
+project-scoped name (`localdev-<project>-<name>`), so LocalStack runs the built
+image on invocation; S3/SQS/SNS event sources are wired through `LambdaGateway`.
+Registration is an upsert: the function's spec hash (image id, handler, limits,
+env, triggers) is stored as a Lambda tag, an unchanged registration is a no-op,
+and a changed one replaces the function and rewires its triggers. Infrastructure's
+`*Resource` and `LambdaService` types are thin shells that delegate to their
+respective capability seam and contribute env vars.
 
 **Swapping providers** (Azure, a real AWS account, a custom S3) means writing a
 sibling bundle that returns different implementations of the same capability

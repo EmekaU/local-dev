@@ -84,7 +84,7 @@ The local engine is not the managed AWS service, so features that only exist in 
 
 The `resources` section lists S3 buckets, SQS queues, and SNS topics, which are created inside LocalStack. Each resource takes a `param_name`, which is the environment variable name your application already uses for it in production. A queue can also set `dlq: true` to get a dead letter queue wired up next to it.
 
-There is also a `lambdas` section for container-based Lambda functions with S3, SQS, and SNS triggers. This part works but is still being finished, so expect rough edges there.
+There is also a `lambdas` section for container-based Lambda functions. Each function is built from its own Dockerfile, registered in LocalStack under a project-scoped name, and can be triggered by S3 events, SQS queues, and SNS topics declared in the same file. Like services, a function is rebuilt and replaced when its code or its configuration changes, and it is removed when the project goes down. Events of type `api` are accepted in the configuration but are not wired to anything yet.
 
 ## The environment files
 
@@ -100,4 +100,4 @@ Database data lives only inside the database container. Running `down` removes t
 
 ## Status
 
-The core of the tool, meaning services, databases, schema application, S3, SQS, SNS, and the environment file generation, is working and tested. Lambda support is partial, as noted above. The project is young and the configuration format may still change.
+The core of the tool, meaning services, databases, schema application, S3, SQS, SNS, Lambda functions with their triggers, and the environment file generation, is working and tested. API gateway style events for Lambda are the one declared feature that is not implemented yet. The project is young and the configuration format may still change.

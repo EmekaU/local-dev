@@ -6,8 +6,9 @@ using Microsoft.Extensions.Logging;
 namespace Localdev.Services;
 
 /// <summary>A container-based Lambda function. Builds the Docker image, then
-/// registers the function and wires up S3/SQS/SNS event triggers through the
-/// LocalStack gateway. LocalStack handles container lifecycle for invocations.</summary>
+/// registers the function under its project-scoped name and wires up S3/SQS/SNS
+/// event triggers through the LocalStack gateway. LocalStack handles container
+/// lifecycle for invocations.</summary>
 internal sealed class LambdaService : IService, IEnvContributor
 {
     private readonly LambdaFunction _cfg;
@@ -33,42 +34,45 @@ internal sealed class LambdaService : IService, IEnvContributor
     public string Name => _cfg.Name;
     public IReadOnlyList<string> DependsOn => _cfg.DependsOn;
 
+    private string PhysicalName => Naming.Resource(_project, _cfg.Name);
     private string DockerignorePath => Path.Combine(_projectRoot, ".localdev", ".dockerignore");
 
+    /// <summary>Reconciles the function to its config and Dockerfile: rebuilds
+    /// the image (an unchanged build is a cheap cache hit), registers the
+    /// function under its project-scoped name, and rewires triggers only when
+    /// the gateway actually created or replaced the function.</summary>
     public async Task StartAsync(CancellationToken ct)
     {
         var imageTag = $"localdev-lambda-{_project}-{_cfg.Name}:latest";
         var dockerfilePath = Path.GetFullPath(Path.Combine(_projectRoot, _cfg.Dockerfile));
         var contextDir = Path.GetDirectoryName(dockerfilePath) ?? ".";
 
-        if (!await _docker.ImageExistsAsync(imageTag, ct))
-        {
-            _logger?.LogInformation(
-                "Building Lambda {Name} from {Dockerfile}...",
-                _cfg.Name, Path.GetFileName(dockerfilePath));
-            await _docker.BuildImageAsync(
-                contextDir, Path.GetFileName(dockerfilePath), imageTag, DockerignorePath, ct);
-        }
+        _logger?.LogInformation(
+            "Building Lambda {Name} from {Dockerfile}...",
+            _cfg.Name, Path.GetFileName(dockerfilePath));
+        var imageId = await _docker.BuildImageAsync(
+            contextDir, Path.GetFileName(dockerfilePath), imageTag, DockerignorePath, ct);
 
-        _functionArn = await _localStack.RegisterFunctionAsync(
+        var registration = await _localStack.RegisterFunctionAsync(
             new LambdaSpec
             {
-                Name = _cfg.Name,
+                Name = PhysicalName,
                 ImageUri = imageTag,
                 TimeoutSeconds = _cfg.Timeout,
                 MemoryMb = _cfg.Memory,
-                Environment = _cfg.Environment
+                Environment = _cfg.Environment,
+                SpecHash = ComputeSpecHash(imageId)
             }, ct);
 
-        await ConfigureEventTriggersAsync(ct);
+        _functionArn = registration.FunctionArn;
+
+        if (registration.Created)
+            await ConfigureEventTriggersAsync(ct);
     }
 
     public async Task StopAsync(CancellationToken ct)
     {
-        if (_functionArn is not null)
-            await _localStack.RemoveEventSourcesAsync(_cfg.Name, _functionArn, ct);
-
-        await _localStack.DeleteFunctionAsync(_cfg.Name, ct);
+        await _localStack.RemoveFunctionAsync(PhysicalName, ct);
         _functionArn = null;
     }
 
@@ -76,7 +80,7 @@ internal sealed class LambdaService : IService, IEnvContributor
     {
         try
         {
-            return await _localStack.FunctionExistsAsync(_cfg.Name, ct)
+            return await _localStack.FunctionExistsAsync(PhysicalName, ct)
                 ? null
                 : new LocaldevException($"Lambda {_cfg.Name} is not registered");
         }
@@ -90,10 +94,32 @@ internal sealed class LambdaService : IService, IEnvContributor
     {
         return new Dictionary<string, string>
         {
-            [$"LAMBDA_{_cfg.Name.ToUpperInvariant()}_NAME"] = _cfg.Name,
+            [$"LAMBDA_{_cfg.Name.ToUpperInvariant()}_NAME"] = PhysicalName,
             [$"LAMBDA_{_cfg.Name.ToUpperInvariant()}_ARN"] =
-                _functionArn ?? $"arn:aws:lambda:us-east-1:000000000000:function:{_cfg.Name}",
+                _functionArn ?? $"arn:aws:lambda:us-east-1:000000000000:function:{PhysicalName}",
         };
+    }
+
+    internal string ComputeSpecHash(string imageId)
+    {
+        var events = _cfg.Events
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => string.Join('|',
+                kv.Key, kv.Value.Type, kv.Value.Bucket, kv.Value.Queue, kv.Value.Topic,
+                kv.Value.BatchSize.ToString(), string.Join(',', kv.Value.S3Events)));
+
+        var canonical = string.Join('\n',
+            imageId,
+            _cfg.Handler,
+            _cfg.Timeout.ToString(),
+            _cfg.Memory.ToString(),
+            string.Join(',', _cfg.Environment.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => $"{kv.Key}={kv.Value}")),
+            string.Join('\n', events));
+
+        var hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexStringLower(hash)[..16];
     }
 
     private async Task ConfigureEventTriggersAsync(CancellationToken ct)
@@ -108,20 +134,20 @@ internal sealed class LambdaService : IService, IEnvContributor
                 {
                     case "s3":
                         await _localStack.WireS3TriggerAsync(
-                            _cfg.Name, _functionArn, Naming.Resource(_project, ev.Bucket), ev.S3Events, ct);
+                            PhysicalName, _functionArn, Naming.Resource(_project, ev.Bucket), ev.S3Events, ct);
                         break;
                     case "sqs":
                         await _localStack.WireSqsTriggerAsync(
-                            _cfg.Name, Naming.Resource(_project, ev.Queue), ev.BatchSize, ct);
+                            PhysicalName, Naming.Resource(_project, ev.Queue), ev.BatchSize, ct);
                         break;
                     case "sns":
                         await _localStack.WireSnsTriggerAsync(
-                            _cfg.Name, _functionArn, Naming.Resource(_project, ev.Topic), ct);
+                            PhysicalName, _functionArn, Naming.Resource(_project, ev.Topic), ct);
                         break;
                     case "api":
                         _logger?.LogInformation(
-                            "Lambda {Name}: API event '{Event}' — " +
-                            "invoke directly via HTTP POST to the Lambda RIE",
+                            "Lambda {Name}: API event '{Event}' is not supported yet — " +
+                            "invoke the function directly through LocalStack instead",
                             _cfg.Name, eventName);
                         break;
                 }
